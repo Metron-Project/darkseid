@@ -40,7 +40,7 @@ version-resolver:
       - documentation
       - github_actions
   default: patch
-change-template: "- $TITLE @$AUTHOR (#$NUMBER)"
+change-template: "- $CHANGE_TITLE @$CHANGE_AUTHOR ($CHANGE_REFERENCE)"
 change-title-escapes: '\<*_&'
 template: |
   ## Changes
