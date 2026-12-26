@@ -55,7 +55,7 @@ from typing import TYPE_CHECKING, ClassVar
 from darkseid.constants import IMAGE_EXTENSIONS
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Generator, Iterable, Iterator
     from typing import Self
 
 logger = logging.getLogger(__name__)
@@ -347,6 +347,32 @@ class Archiver(ABC):
             consider implementing streaming read methods in concrete classes.
 
         """
+
+    def iter_files(self, filenames: Iterable[str]) -> Iterator[tuple[str, bytes]]:
+        """Read several files from the archive, one after another.
+
+        Prefer this over calling read_file() in a loop. Backends where opening the
+        archive or seeking within it is expensive override it to open the archive
+        once; this default simply calls read_file() for each name.
+
+        Args:
+            filenames: Paths of the files within the archive, as for read_file().
+
+        Yields:
+            Each file name and its contents, in the order requested.
+
+        Raises:
+            ArchiverFileTooLargeError: If a file's uncompressed size exceeds MAX_READ_SIZE.
+            ArchiverReadError: If a file cannot be read. Iteration can't continue after
+                an error, and files preceding the unreadable one may not have been yielded.
+
+        Note:
+            The archive may stay open until the iterator is exhausted or closed, so
+            don't modify the archive while iterating.
+
+        """
+        for filename in filenames:
+            yield filename, self.read_file(filename)
 
     @abstractmethod
     def write_file(self, archive_file: str, data: str | bytes) -> bool:

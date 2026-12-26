@@ -54,6 +54,8 @@ from darkseid.metadata.metroninfo import MetronInfo
 from darkseid.validate import SchemaVersion, ValidateMetadata, ValidationError
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from darkseid.archivers.archiver import Archiver
 
 logger = logging.getLogger(__name__)
@@ -1237,14 +1239,47 @@ class Comic:
             metadata: The metadata object containing pages.
 
         """
+        pages_by_filename: dict[str, list[ImageMetadata]] = {}
         for page in metadata.pages:
             if self._should_calculate_page_info(page):
-                try:
-                    self._calculate_page_info(page)
-                except Exception:  # Page data is untrusted; sizing is best effort
-                    logger.exception(
-                        "Error calculating page info for page %s", page.get("Image", "unknown")
-                    )
+                filename = self._get_page_filename(page)
+                if filename is not None:
+                    pages_by_filename.setdefault(filename, []).append(page)
+
+        for filename, data in self._iter_files_safely(list(pages_by_filename)):
+            for page in pages_by_filename[filename]:
+                self._set_page_info(page, data, filename)
+
+    def _iter_files_safely(self, filenames: list[str]) -> Iterator[tuple[str, bytes]]:
+        """Read several files from the archive, logging and leaving out unreadable ones.
+
+        Files are read in bulk. If that fails, the rest are read one at a time so that
+        a single bad file doesn't affect the others.
+
+        Args:
+            filenames: The names of the files to read.
+
+        Yields:
+            Each readable file's name and contents.
+
+        """
+        if not filenames:
+            return
+
+        remaining = dict.fromkeys(filenames)
+        try:
+            for filename, data in self._archiver.iter_files(filenames):
+                del remaining[filename]
+                yield filename, data
+        except (OSError, ArchiverReadError) as e:
+            logger.warning(
+                "Bulk read of '%s' failed, reading files individually: %s", self._path, e
+            )
+
+        for filename in remaining:
+            data = self._read_file_safely(filename)
+            if data is not None:
+                yield filename, data
 
     @staticmethod
     def _should_calculate_page_info(page: ImageMetadata) -> bool:
@@ -1258,40 +1293,42 @@ class Comic:
         )
         return any(key not in page for key in required_keys)
 
-    def _calculate_page_info(self, page: ImageMetadata) -> None:
-        """Calculate and set page information.
-
-        Args:
-            page: The page metadata to update.
-
-        """
+    def _get_page_filename(self, page: ImageMetadata) -> str | None:
+        """Get the archive filename a page's metadata refers to, or None if it's invalid."""
         image = page.get("Image")
         try:
             if image is None:
                 raise ValueError  # noqa: TRY301
             idx = int(image)
-        except ValueError:
-            logger.warning("Invalid page index in metadata: %s", image)
-            return
+            self._validate_page_index(idx)
+        except (TypeError, ValueError, OverflowError):  # Page data is untrusted
+            logger.warning("Invalid page index in metadata for %s: %s", self._path, image)
+            return None
+        return self.get_page_name(idx)
 
-        data = self.get_page(idx)
-        if data is None:
-            return
+    def _set_page_info(self, page: ImageMetadata, data: bytes, filename: str) -> None:
+        """Set a page's size in bytes and, when they can be read, its dimensions.
 
-        # Always set the image size
+        Args:
+            page: The page metadata to update.
+            data: The image data.
+            filename: The page's filename, for logging.
+
+        """
         page["ImageSize"] = str(len(data))
-
-        # Try to get image dimensions
-        self._set_image_dimensions(page, data, idx)
+        try:
+            self._set_image_dimensions(page, data, filename)
+        except Exception:  # Image data is untrusted; sizing is best effort
+            logger.exception("Error calculating page info for page %s", filename)
 
     @staticmethod
-    def _set_image_dimensions(page: ImageMetadata, data: bytes, idx: int) -> None:
+    def _set_image_dimensions(page: ImageMetadata, data: bytes, filename: str) -> None:
         """Set image dimensions for a page.
 
         Args:
             page: The page metadata to update.
             data: The image data.
-            idx: The page index for logging.
+            filename: The page's filename, for logging.
 
         """
         if not PILLOW_AVAILABLE:
@@ -1303,7 +1340,7 @@ class Comic:
                 page["ImageWidth"] = str(width)
         except (OSError, Image.DecompressionBombError):
             # If we can't get dimensions, at least we have the size
-            logger.debug("Could not get image dimensions for page %d", idx)
+            logger.debug("Could not get image dimensions for page %s", filename)
 
     def export_as_zip(self, zip_filename: Path) -> bool:
         """Export the comic archive to CBZ (ZIP) format.

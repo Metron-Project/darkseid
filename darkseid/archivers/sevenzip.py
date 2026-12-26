@@ -39,7 +39,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import suppress
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 # Pyright treats the module as always bound; at runtime it's only used when available.
 if TYPE_CHECKING:
@@ -57,6 +57,7 @@ except ImportError:
 from darkseid.archivers.archiver import Archiver, ArchiverReadError
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
     from pathlib import Path
 
     from py7zr import FileInfo, SevenZipFile
@@ -171,6 +172,10 @@ class SevenZipArchiver(Archiver):
 
     """
 
+    # Uncompressed bytes iter_files() holds in memory at once. Each batch decompresses a
+    # solid archive again from the start, so smaller batches use less memory but are slower.
+    _ITER_BATCH_SIZE: ClassVar[int] = 64 * 1024 * 1024  # 64 MiB
+
     def __init__(self, path: Path) -> None:
         """Initialize SevenZipArchiver.
 
@@ -267,8 +272,68 @@ class SevenZipArchiver(Archiver):
         else:
             return content
 
+    def iter_files(self, filenames: Iterable[str]) -> Iterator[tuple[str, bytes]]:
+        """Read several files, decompressing them in batches.
+
+        Reading a file from a solid archive decompresses everything before it, so
+        reading files together is far faster than calling read_file() for each.
+        See Archiver.iter_files() for the full contract.
+        """
+        # py7zr expects consistent path separators
+        requested = [(filename, filename.replace("\\", "/")) for filename in filenames]
+        if not requested:
+            return
+        try:
+            with py7zr.SevenZipFile(self._path, mode="r") as archive:
+                infos = {info.filename: info for info in archive.list() if not info.is_directory}
+                for batch in self._batch_files(requested, infos):
+                    archive.reset()  # py7zr can't extract twice without this
+                    contents = self._extract_files(archive, [infos[name] for _, name in batch])
+                    for filename, name in batch:
+                        yield filename, contents[name]
+                    del contents  # Free this batch before reading the next
+        except ArchiverReadError:
+            raise
+        except Exception as e:
+            self._handle_error("read", "<multiple files>", e)
+            msg = f"Failed to read files from {self._path}: {e}"
+            raise ArchiverReadError(msg) from e
+
+    def _batch_files(
+        self, requested: list[tuple[str, str]], infos: dict[str, FileInfo]
+    ) -> Iterator[list[tuple[str, str]]]:
+        """Split files into batches of at most _ITER_BATCH_SIZE uncompressed bytes.
+
+        A file larger than that gets a batch of its own.
+
+        Args:
+            requested: Pairs of the requested file name and its name in the archive.
+            infos: The archive's entries by name.
+
+        Yields:
+            Consecutive, non-empty runs of requested.
+
+        Raises:
+            ArchiverReadError: If a file isn't in the archive.
+
+        """
+        batch: list[tuple[str, str]] = []
+        batch_size = 0
+        for filename, name in requested:
+            if name not in infos:
+                msg = f"File not found in archive: {filename}"
+                raise ArchiverReadError(msg)
+            size = infos[name].uncompressed
+            if batch and batch_size + size > self._ITER_BATCH_SIZE:
+                yield batch
+                batch, batch_size = [], 0
+            batch.append((filename, name))
+            batch_size += size
+        if batch:
+            yield batch
+
     def _extract_files(self, archive: SevenZipFile, infos: list[FileInfo]) -> dict[str, bytes]:
-        """Read the given files from an open archive into memory, for rewriting.
+        """Read the given files from an open archive into memory.
 
         Each file's declared uncompressed size is checked against MAX_READ_SIZE
         before anything is decompressed.
@@ -290,7 +355,8 @@ class SevenZipArchiver(Archiver):
         for info in infos:
             self._check_size(info.filename, info.uncompressed, self.MAX_READ_SIZE)
 
-        names = [info.filename for info in infos]
+        # Each product can only be read once, so leave out repeated names
+        names = list(dict.fromkeys(info.filename for info in infos))
         factory = py7zr.io.BytesIOFactory(self.MAX_READ_SIZE + 1)
         archive.extract(targets=names, factory=factory)
 
