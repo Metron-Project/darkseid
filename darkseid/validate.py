@@ -110,6 +110,9 @@ class ValidateMetadata:
         SchemaVersion.COMIC_INFO_V1,
     ]
 
+    # Compiled schemas, shared by every instance
+    _schema_cache: ClassVar[dict[SchemaVersion, XMLSchemaBase]] = {}
+
     def __init__(self, xml: bytes) -> None:
         """Initialize the ValidateMetadata instance with XML data.
 
@@ -125,7 +128,6 @@ class ValidateMetadata:
             raise ValidationError(msg)
 
         self.xml = xml
-        self._schema_cache: dict[SchemaVersion, XMLSchemaBase] = {}
 
     @classmethod
     def _get_schema_path(cls, schema_version: SchemaVersion) -> Path | None:
@@ -158,9 +160,45 @@ class ValidateMetadata:
             logger.exception(f"Schema file not found for {schema_version}")
             return None
 
+    @classmethod
+    def load_schema(cls, schema_version: SchemaVersion) -> XMLSchemaBase | None:
+        """Get a compiled schema, compiling it only the first time it is needed.
+
+        Compiling a schema takes far longer than validating with it, so compiled schemas
+        are kept for the life of the process and shared between instances and threads.
+
+        Args:
+            schema_version: The schema version to retrieve.
+
+        Returns:
+            The compiled schema, or None if it is unavailable. Failures aren't cached.
+
+        """
+        if schema_version in cls._schema_cache:
+            return cls._schema_cache[schema_version]
+
+        config = cls._SCHEMA_CONFIG.get(schema_version)
+        if not config:
+            return None
+
+        schema_path = cls._get_schema_path(schema_version)
+        if schema_path is None:
+            return None
+
+        try:
+            # Metadata comes from untrusted archives, so always parse it with xmlschema's
+            # SafeXMLParser (which forbids entities) rather than relying on the
+            # platform's expat build to limit entity expansion.
+            schema = config["schema_class"](schema_path, defuse="always")
+        except Exception:
+            logger.exception(f"Failed to load schema {schema_version}")
+            return None
+        # Threads that get here together each compile a copy; all but one are discarded.
+        return cls._schema_cache.setdefault(schema_version, schema)
+
     @contextmanager
     def _get_schema(self, schema_version: SchemaVersion) -> Generator[XMLSchemaBase | None]:
-        """Context manager to get and cache schema instances.
+        """Context manager to get schema instances.
 
         Args:
             schema_version: The schema version to retrieve.
@@ -169,35 +207,7 @@ class ValidateMetadata:
             The schema instance or None if unavailable.
 
         """
-        if schema_version in self._schema_cache:
-            yield self._schema_cache[schema_version]
-            return
-
-        if schema_version == SchemaVersion.UNKNOWN:
-            yield None
-            return
-
-        config = self._SCHEMA_CONFIG.get(schema_version)
-        if not config:
-            yield None
-            return
-
-        schema_path = self._get_schema_path(schema_version)
-        if schema_path is None:
-            yield None
-            return
-
-        try:
-            schema_class = config["schema_class"]
-            # Metadata comes from untrusted archives, so always parse it with xmlschema's
-            # SafeXMLParser (which forbids entities) rather than relying on the
-            # platform's expat build to limit entity expansion.
-            schema = schema_class(schema_path, defuse="always")
-            self._schema_cache[schema_version] = schema
-            yield schema
-        except Exception:
-            logger.exception(f"Failed to load schema {schema_version}")
-            yield None
+        yield self.load_schema(schema_version)
 
     def _is_valid(self, schema_version: SchemaVersion) -> bool:
         """Validate the XML against a specific schema version.
