@@ -15,8 +15,7 @@ import re
 from enum import StrEnum
 from pathlib import Path
 
-from darkseid.archivers.pdf import PYMUPDF_AVAILABLE
-from darkseid.archivers.sevenzip import PY7ZR_AVAILABLE
+from darkseid.archivers.factory import ArchiverFactory
 from darkseid.constants import CB7, CBR, CBT, CBZ, PDF
 
 
@@ -107,18 +106,16 @@ def get_recursive_filelist(path_list: list[Path]) -> list[Path]:
         True
 
     """
-    comic_extensions = [f"*{CBZ}", f"*{CBR}", f"*{CBT}"]
-    if PY7ZR_AVAILABLE:
-        comic_extensions += [f"*{CB7}"]
-    if PYMUPDF_AVAILABLE:
-        comic_extensions += [f"*{PDF}"]
     filelist: list[Path] = []
 
     for path_item in path_list:
         path = Path(path_item)
         if path.is_dir():
-            for extension in comic_extensions:
-                filelist.extend(path.rglob(extension))
+            for extension in (CBZ, CBR, CBT, CB7, PDF):
+                found = list(path.rglob(f"*{extension}"))
+                # Only check the format if there are files, as that can be slow for CB7 and PDF
+                if found and ArchiverFactory.is_supported(found[0]):
+                    filelist.extend(found)
         elif path.exists():  # Only add existing files
             filelist.append(path)
 

@@ -32,7 +32,7 @@ import logging
 from contextlib import contextmanager, suppress
 from typing import TYPE_CHECKING, Any
 
-from darkseid._lazy import LazyModule, is_installed
+from darkseid._lazy import LazyModule, can_import
 from darkseid.archivers.archiver import Archiver, ArchiverReadError
 
 # PyMuPDF is slow to import, so it's only loaded once a PDF is used.
@@ -41,12 +41,20 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     import pymupdf
+
+    PYMUPDF_AVAILABLE: bool
 else:
     pymupdf = LazyModule("pymupdf")
 
-PYMUPDF_AVAILABLE = is_installed("pymupdf")
-
 logger = logging.getLogger(__name__)
+
+
+def __getattr__(name: str) -> bool:
+    """Work out PYMUPDF_AVAILABLE when it is first used, since that imports pymupdf."""
+    if name == "PYMUPDF_AVAILABLE":
+        return can_import("pymupdf")
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)
 
 
 class PdfArchiver(Archiver):
@@ -142,11 +150,18 @@ class PdfArchiver(Archiver):
         Yields:
             pymupdf.Document: The opened PDF document.
 
+        Raises:
+            ArchiverReadError: If PyMuPDF is installed but can't be imported.
+
         Note:
             This ensures the PDF is properly closed even if an exception occurs.
 
         """
-        doc = pymupdf.open(self.path)
+        try:
+            doc = pymupdf.open(self.path)
+        except ImportError as e:
+            msg = f"PyMuPDF can't be imported: {e}"
+            raise ArchiverReadError(msg) from e
         try:
             yield doc
         finally:
@@ -223,12 +238,12 @@ class PdfArchiver(Archiver):
                 self._check_size(archive_file, len(data), max_size)
                 return data
 
+        except ArchiverReadError:  # Must come first: pymupdf may not be importable
+            raise
         except pymupdf.FileDataError as e:
             self._handle_error("read", archive_file, e)
             msg = f"Corrupt or invalid PDF file: {e}"
             raise ArchiverReadError(msg) from e
-        except ArchiverReadError:
-            raise
         except Exception as e:
             self._handle_error("read", archive_file, e)
             msg = f"Failed to read page from PDF: {e}"
@@ -263,12 +278,12 @@ class PdfArchiver(Archiver):
                 self._check_size(archive_file, len(data), max_size)
                 return data
 
+        except ArchiverReadError:  # Must come first: pymupdf may not be importable
+            raise
         except pymupdf.FileDataError as e:
             self._handle_error("read", archive_file, e)
             msg = f"Corrupt or invalid PDF file: {e}"
             raise ArchiverReadError(msg) from e
-        except ArchiverReadError:
-            raise
         except Exception as e:
             self._handle_error("read", archive_file, e)
             msg = f"Failed to read embedded file from PDF: {e}"
@@ -437,7 +452,8 @@ class PdfArchiver(Archiver):
                 then embedded files such as 'ComicInfo.xml', sorted alphabetically.
 
         Raises:
-            ArchiverReadError: If the PDF is corrupt or invalid.
+            ArchiverReadError: If the PDF is corrupt or invalid, or PyMuPDF can't be
+                imported.
 
         """
         try:
@@ -446,6 +462,8 @@ class PdfArchiver(Archiver):
                     f"page_{i + 1:0{self.PAGE_NUMBER_PADDING}d}.png" for i in range(len(doc))
                 ]
                 return page_files + sorted(doc.embfile_names())
+        except ArchiverReadError:  # Must come first: pymupdf may not be importable
+            raise
         except pymupdf.FileDataError as e:
             msg = f"Corrupt or invalid PDF file: {e}"
             raise ArchiverReadError(msg) from e

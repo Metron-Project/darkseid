@@ -42,7 +42,7 @@ from collections import Counter
 from contextlib import suppress
 from typing import TYPE_CHECKING, ClassVar
 
-from darkseid._lazy import LazyModule, is_installed
+from darkseid._lazy import LazyModule, can_import
 from darkseid.archivers.archiver import Archiver, ArchiverReadError
 
 # py7zr is slow to import, so it's only loaded once a 7z archive is used.
@@ -53,12 +53,20 @@ if TYPE_CHECKING:
     import py7zr
     import py7zr.io
     from py7zr import FileInfo, SevenZipFile
+
+    PY7ZR_AVAILABLE: bool
 else:
     py7zr = LazyModule("py7zr")
 
-PY7ZR_AVAILABLE = is_installed("py7zr")
-
 logger = logging.getLogger(__name__)
+
+
+def __getattr__(name: str) -> bool:
+    """Work out PY7ZR_AVAILABLE when it is first used, since that imports py7zr."""
+    if name == "PY7ZR_AVAILABLE":
+        return can_import("py7zr")
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)
 
 
 class SevenZipArchiver(Archiver):

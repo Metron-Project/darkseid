@@ -265,7 +265,6 @@ class Comic:
         """
         self._path: Path = Path(path) if isinstance(path, str) else path
         # This needs to be initialized *before* the archivers
-        self._supported_extensions: set[str] = set()
         self._validate_path()
         self._initialize_archiver()
         self._initialize_attributes()
@@ -293,8 +292,6 @@ class Comic:
         except Exception as e:
             msg = f"Failed to create archiver for {self._path}: {e}"
             raise ComicArchiveError(msg) from e
-        # Set the supported archive extensions
-        self._supported_extensions = set(ArchiverFactory.get_supported_extensions())
 
     def _initialize_attributes(self) -> None:
         """Initialize instance attributes and set up caching system."""
@@ -477,9 +474,7 @@ class Comic:
             Use is_valid_comic() for a more comprehensive validation.
 
         """
-        return (self._path.suffix.lower() in self._supported_extensions) and (
-            self.get_number_of_pages() > 0
-        )
+        return ArchiverFactory.is_supported(self._path) and self.get_number_of_pages() > 0
 
     def get_page(self, index: int) -> bytes | None:
         """Retrieve the raw image data for a specific page.
