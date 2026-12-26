@@ -2015,3 +2015,45 @@ def test_seven_zip_size_limit_uses_the_copy_that_is_read(temp_dir, monkeypatch):
     assert list(archiver.iter_files(["a.jpg"])) == [("a.jpg", small)]
     with pytest.raises(ArchiverFileTooLargeError):
         list(SevenZipArchiver(temp_dir / "too_large.cb7").iter_files(["a.jpg"]))
+
+
+def _write_zip_with_damaged_file(path, name, compression, offset):
+    """Write a ZIP and flip a byte at an offset from the end of a file's local header."""
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("good.jpg", b"good")
+        zf.writestr(name, b"data" * 100, compress_type=compression)
+        header_offset = zf.getinfo(name).header_offset
+    data = bytearray(path.read_bytes())
+    data[header_offset + zipfile.sizeFileHeader + len(name.encode()) + offset] ^= 0xFF
+    path.write_bytes(data)
+
+
+@pytest.mark.parametrize(
+    ("compression", "offset"),
+    [
+        pytest.param(zipfile.ZIP_STORED, -5, id="file name"),
+        pytest.param(zipfile.ZIP_STORED, 0, id="stored"),
+        pytest.param(zipfile.ZIP_DEFLATED, 0, id="deflate"),
+        pytest.param(zipfile.ZIP_BZIP2, 0, id="bzip2"),
+        pytest.param(zipfile.ZIP_LZMA, 4, id="lzma"),
+        pytest.param(
+            getattr(zipfile, "ZIP_ZSTANDARD", None),
+            4,
+            id="zstandard",
+            marks=pytest.mark.skipif(
+                not hasattr(zipfile, "ZIP_ZSTANDARD"), reason="Needs Python 3.14"
+            ),
+        ),
+    ],
+)
+def test_zip_damaged_file_raises_read_error(temp_dir, compression, offset):
+    """However a file is damaged, reading it raises ArchiverReadError."""
+    path = temp_dir / "damaged.cbz"
+    _write_zip_with_damaged_file(path, "b\u00e9.jpg", compression, offset)
+    archiver = ZipArchiver(path)
+
+    with pytest.raises(ArchiverReadError):
+        archiver.read_file("b\u00e9.jpg")
+    with pytest.raises(ArchiverReadError):
+        list(archiver.iter_files(["b\u00e9.jpg"]))
+    assert archiver.read_file("good.jpg") == b"good"

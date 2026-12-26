@@ -2228,3 +2228,32 @@ def test_page_sizes_with_duplicate_and_invalid_page_indexes(cb7_pages):
 
     widths = [page.get("ImageWidth") for page in metadata.pages]
     assert widths == ["20", "20", None, None, None, None, None, "10"]
+
+
+def _damage_local_file_name(path, name):
+    """Make a file's name in its local ZIP header invalid UTF-8."""
+    with zipfile.ZipFile(path) as zf:
+        info = zf.getinfo(name)
+    data = bytearray(path.read_bytes())
+    data[info.header_offset + 7] |= 0x08  # Flag the name as UTF-8
+    data[info.header_offset + zipfile.sizeFileHeader] = 0xFF
+    path.write_bytes(data)
+
+
+def test_get_page_returns_none_for_damaged_page(sample_cbz_file):
+    """A damaged page is reported as None, and the other pages can still be read."""
+    _damage_local_file_name(sample_cbz_file, "page001.jpg")
+    comic = Comic(sample_cbz_file)
+
+    assert comic.get_page(0) is None
+    assert comic.get_page(1) is not None
+
+
+def test_read_metadata_handles_damaged_metadata_file(sample_cbz_file):
+    """Damaged metadata gives an empty result, or ComicMetadataError when strict."""
+    _damage_local_file_name(sample_cbz_file, "ComicInfo.xml")
+    comic = Comic(sample_cbz_file)
+
+    assert comic.read_metadata(MetadataFormat.COMIC_INFO).is_empty
+    with pytest.raises(ComicMetadataError):
+        comic.read_metadata(MetadataFormat.COMIC_INFO, strict=True)

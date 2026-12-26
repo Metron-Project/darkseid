@@ -20,8 +20,6 @@ Examples:
 from __future__ import annotations
 
 import logging
-import lzma
-import zlib
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -163,6 +161,8 @@ class ZipArchiver(Archiver):
         """Convert failures while reading archive_file to ArchiverReadError."""
         try:
             yield
+        except ArchiverReadError:
+            raise
         except BadZipfile as e:
             self._handle_error("read", archive_file, e)
             msg = f"Corrupt ZIP file: {e}"
@@ -174,9 +174,10 @@ class ZipArchiver(Archiver):
         except KeyError as e:
             msg = f"File not found in archive: {archive_file}"
             raise ArchiverReadError(msg) from e
-        except (RuntimeError, NotImplementedError, EOFError, zlib.error, lzma.LZMAError) as e:
-            # zipfile reports encrypted members as RuntimeError and unsupported compression
-            # as NotImplementedError; corrupt compressed data surfaces as the codec's error.
+        except Exception as e:
+            # zipfile doesn't wrap everything a damaged archive can cause: corrupt data raises
+            # the codec's own error, and a corrupt file name UnicodeDecodeError. It also reports
+            # encrypted members as RuntimeError and unsupported ones as NotImplementedError.
             self._handle_error("read", archive_file, e)
             msg = f"Cannot read '{archive_file}' from ZIP file: {e}"
             raise ArchiverReadError(msg) from e
