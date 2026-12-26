@@ -38,8 +38,9 @@ Examples:
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from contextlib import suppress
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 # Pyright treats the module as always bound; at runtime it's only used when available.
 if TYPE_CHECKING:
@@ -57,6 +58,7 @@ except ImportError:
 from darkseid.archivers.archiver import Archiver, ArchiverReadError
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
     from pathlib import Path
 
     from py7zr import FileInfo, SevenZipFile
@@ -171,6 +173,10 @@ class SevenZipArchiver(Archiver):
 
     """
 
+    # Uncompressed bytes iter_files() holds in memory at once. Each batch decompresses a
+    # solid archive again from the start, so smaller batches use less memory but are slower.
+    _ITER_BATCH_SIZE: ClassVar[int] = 64 * 1024 * 1024  # 64 MiB
+
     def __init__(self, path: Path) -> None:
         """Initialize SevenZipArchiver.
 
@@ -267,15 +273,106 @@ class SevenZipArchiver(Archiver):
         else:
             return content
 
+    def iter_files(self, filenames: Iterable[str]) -> Iterator[tuple[str, bytes]]:
+        """Read several files, decompressing them in batches.
+
+        Reading a file from a solid archive decompresses everything before it, so
+        reading files together is far faster than calling read_file() for each.
+        See Archiver.iter_files() for the full contract.
+        """
+        # py7zr expects consistent path separators
+        requested = [(filename, filename.replace("\\", "/")) for filename in filenames]
+        if not requested:
+            return
+        try:
+            with py7zr.SevenZipFile(self._path, mode="r") as archive:
+                infos = self._first_by_name(
+                    info for info in archive.list() if not info.is_directory
+                )
+                for batch in self._batch_files(requested, infos):
+                    contents = self._extract_files(archive, [infos[name] for _, name in batch])
+                    for filename, name in batch:
+                        yield filename, contents[name]
+                    del contents  # Free this batch before reading the next
+        except ArchiverReadError:
+            raise
+        except Exception as e:
+            self._handle_error("read", "<multiple files>", e)
+            msg = f"Failed to read files from {self._path}: {e}"
+            raise ArchiverReadError(msg) from e
+
+    def _batch_files(
+        self, requested: list[tuple[str, str]], infos: dict[str, FileInfo]
+    ) -> Iterator[list[tuple[str, str]]]:
+        """Split files into batches of at most _ITER_BATCH_SIZE uncompressed bytes.
+
+        A file larger than that gets a batch of its own.
+
+        Args:
+            requested: Pairs of the requested file name and its name in the archive.
+            infos: The archive's entries by name.
+
+        Yields:
+            Consecutive, non-empty runs of requested.
+
+        Raises:
+            ArchiverReadError: If a file isn't in the archive.
+
+        """
+        batch: list[tuple[str, str]] = []
+        batch_size = 0
+        for filename, name in requested:
+            if name not in infos:
+                msg = f"File not found in archive: {filename}"
+                raise ArchiverReadError(msg)
+            size = infos[name].uncompressed
+            if batch and batch_size + size > self._ITER_BATCH_SIZE:
+                yield batch
+                batch, batch_size = [], 0
+            batch.append((filename, name))
+            batch_size += size
+        if batch:
+            yield batch
+
+    @staticmethod
+    def _first_by_name(infos: Iterable[FileInfo]) -> dict[str, FileInfo]:
+        """Map file names to entries, using the first of a repeated name as read_file() does."""
+        first: dict[str, FileInfo] = {}
+        for info in infos:
+            first.setdefault(info.filename, info)
+        return first
+
+    @staticmethod
+    def _split_clashing_names(archive: SevenZipFile, names: Iterable[str]) -> list[list[str]]:
+        """Split names into groups that can each be extracted together safely.
+
+        py7zr extracts the repeats of a file named "a" as "a_0", "a_1" and so on, which
+        can't be told apart from real files with those names. Any such file is put in a
+        group of its own.
+        """
+        renamed = {
+            f"{name}_{i}"
+            for name, count in Counter(archive.getnames()).items()
+            for i in range(count - 1)
+        }
+        together, alone = [], []
+        for name in names:
+            if name in renamed:
+                alone.append([name])
+            else:
+                together.append(name)
+        return [together, *alone] if together else alone
+
     def _extract_files(self, archive: SevenZipFile, infos: list[FileInfo]) -> dict[str, bytes]:
-        """Read the given files from an open archive into memory, for rewriting.
+        """Read the given files from an open archive into memory.
 
         Each file's declared uncompressed size is checked against MAX_READ_SIZE
         before anything is decompressed.
 
         Args:
             archive: The archive, opened for reading.
-            infos: Entries from archive.list() to read.
+            infos: Entries from archive.list() to read. Only the first of a repeated
+                name is read.
 
         Returns:
             A mapping of file name to contents, in the order given.
@@ -285,21 +382,20 @@ class SevenZipArchiver(Archiver):
             Exception: Any py7zr failure reading the archive.
 
         """
-        if not infos:
-            return {}
-        for info in infos:
+        first = self._first_by_name(infos)
+        for info in first.values():
             self._check_size(info.filename, info.uncompressed, self.MAX_READ_SIZE)
 
-        names = [info.filename for info in infos]
-        factory = py7zr.io.BytesIOFactory(self.MAX_READ_SIZE + 1)
-        archive.extract(targets=names, factory=factory)
-
         members = {}
-        for filename in names:
-            content = factory.products[filename].read()
-            self._check_size(filename, len(content), self.MAX_READ_SIZE)
-            members[filename] = content
-        return members
+        for names in self._split_clashing_names(archive, first):
+            archive.reset()  # py7zr can't extract twice without this
+            factory = py7zr.io.BytesIOFactory(self.MAX_READ_SIZE + 1)
+            archive.extract(targets=names, factory=factory)
+            for filename in names:
+                content = factory.products[filename].read()
+                self._check_size(filename, len(content), self.MAX_READ_SIZE)
+                members[filename] = content
+        return {filename: members[filename] for filename in first}
 
     def _write_archive(self, files: dict[str, bytes]) -> None:
         """Write a new archive holding files and swap it in for the current one.

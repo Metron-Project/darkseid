@@ -6,6 +6,7 @@ import io
 import tarfile
 import tempfile
 import zipfile
+from functools import partial
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -13,7 +14,7 @@ import pytest
 from PIL import Image
 from py7zr import py7zr
 
-from darkseid.archivers import ArchiverReadError
+from darkseid.archivers import Archiver, ArchiverReadError
 from darkseid.comic import (
     _FORMAT_SPECS,
     COMIC_RACK_FILENAME,
@@ -1220,6 +1221,7 @@ def test_apply_archive_info_to_metadata_with_page_sizes(sample_cbz_file, sample_
         mock_archiver = Mock()
         mock_archiver.get_filename_list.return_value = ["page1.jpg"]
         mock_archiver.read_file.return_value = b"fake image data"
+        mock_archiver.iter_files = partial(Archiver.iter_files, mock_archiver)
         mock_factory.return_value = mock_archiver
 
         comic = Comic(sample_cbz_file)
@@ -1291,6 +1293,7 @@ def test_apply_archive_info_to_metadata_image_error(sample_cbz_file, sample_meta
         mock_archiver = Mock()
         mock_archiver.get_filename_list.return_value = ["page1.jpg"]
         mock_archiver.read_file.return_value = b"fake image data"
+        mock_archiver.iter_files = partial(Archiver.iter_files, mock_archiver)
         mock_factory.return_value = mock_archiver
 
         comic = Comic(sample_cbz_file)
@@ -2154,7 +2157,74 @@ def test_failed_export_as_zip_keeps_existing_target(sample_seven_zip_path, sampl
     original = sample_cbz_file.read_bytes()
     comic = Comic(sample_seven_zip_path)
 
-    with patch.object(comic._archiver, "read_file", side_effect=ArchiverReadError("bad")):
+    with patch.object(comic._archiver, "iter_files", side_effect=ArchiverReadError("bad")):
         assert comic.export_as_zip(sample_cbz_file) is False
 
     assert sample_cbz_file.read_bytes() == original
+
+
+@pytest.fixture
+def cb7_pages(temp_dir):
+    """Create a CB7 whose pages all have different dimensions."""
+    path = temp_dir / "pages.cb7"
+    with py7zr.SevenZipFile(path, "w") as zf:
+        for i in range(1, 5):
+            buffer = io.BytesIO()
+            Image.new("RGB", (i * 10, i * 20)).save(buffer, format="PNG")
+            zf.writestr(buffer.getvalue(), f"page{i}.png")
+    return path
+
+
+def _page_dimensions(comic):
+    pages = comic.read_metadata(MetadataFormat.COMIC_INFO).pages
+    return [(page.get("ImageWidth"), page.get("ImageHeight")) for page in pages]
+
+
+def test_page_sizes_are_read_in_bulk(cb7_pages):
+    """Page sizing reads the pages together, and matches each to the right page."""
+    comic = Comic(cb7_pages)
+    metadata = Metadata(series=Series("Foo"))
+    metadata.set_default_page_list(4)
+
+    with patch.object(comic._archiver, "read_file") as mock_read:
+        assert comic.write_metadata(metadata, MetadataFormat.COMIC_INFO)
+        mock_read.assert_not_called()
+
+    assert _page_dimensions(comic) == [("10", "20"), ("20", "40"), ("30", "60"), ("40", "80")]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [ArchiverReadError("bad"), RuntimeError("codec"), UnicodeDecodeError("utf-8", b"", 0, 1, "x")],
+)
+def test_page_sizes_survive_one_unreadable_page(cb7_pages, error):
+    """When the bulk read fails, every page that can be read still gets its size."""
+    comic = Comic(cb7_pages)
+    metadata = Metadata(series=Series("Foo"))
+    metadata.set_default_page_list(4)
+    read_file = comic._archiver.read_file
+
+    def failing_read(name, max_size=None):
+        if name == "page2.png":
+            raise error
+        return read_file(name, max_size)
+
+    with (
+        patch.object(comic._archiver, "read_file", failing_read),
+        patch.object(comic._archiver, "iter_files", partial(Archiver.iter_files, comic._archiver)),
+    ):
+        assert comic.write_metadata(metadata, MetadataFormat.COMIC_INFO)
+
+    assert _page_dimensions(comic) == [("10", "20"), (None, None), ("30", "60"), ("40", "80")]
+
+
+def test_page_sizes_with_duplicate_and_invalid_page_indexes(cb7_pages):
+    """Pages sharing an index are all sized, and bad indexes don't affect the others."""
+    comic = Comic(cb7_pages)
+    metadata = Metadata()
+    metadata.pages = [{"Image": i} for i in (1, 1, -1, 99, None, "x", [], 0)]
+
+    comic._calculate_all_page_info(metadata)
+
+    widths = [page.get("ImageWidth") for page in metadata.pages]
+    assert widths == ["20", "20", None, None, None, None, None, "10"]

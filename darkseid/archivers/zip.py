@@ -22,9 +22,9 @@ from __future__ import annotations
 import logging
 import lzma
 import zlib
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from zipfile import is_zipfile
 
 import rarfile
@@ -32,6 +32,9 @@ from zipremove import ZIP_DEFLATED, ZIP_STORED, BadZipfile, ZipFile
 
 from darkseid.archivers.archiver import Archiver, ArchiverReadError
 from darkseid.constants import IMAGE_EXTENSIONS
+
+if TYPE_CHECKING:
+    from collections.abc import Generator, Iterable, Iterator
 
 logger = logging.getLogger(__name__)
 
@@ -132,12 +135,34 @@ class ZipArchiver(Archiver):
             >>> text = content.decode('utf-8')
 
         """
+        with self._read_errors(archive_file), ZipFile(self.path, mode="r") as zf:
+            return self._read_member(zf, archive_file, self._resolve_max_size(max_size))
+
+    def iter_files(self, filenames: Iterable[str]) -> Iterator[tuple[str, bytes]]:
+        """Read several files, opening the ZIP file only once.
+
+        See Archiver.iter_files() for the full contract.
+        """
+        with self._read_errors("<open>"):
+            archive = ZipFile(self.path, mode="r")
+        with archive as zf:
+            for filename in filenames:
+                with self._read_errors(filename):
+                    data = self._read_member(zf, filename, self.MAX_READ_SIZE)
+                yield filename, data
+
+    def _read_member(self, zf: ZipFile, archive_file: str, max_size: int) -> bytes:
+        """Read a file from an open ZIP file, refusing one larger than max_size."""
+        info = zf.getinfo(archive_file)
+        # zipfile never decompresses past the recorded file_size.
+        self._check_size(archive_file, info.file_size, max_size)
+        return zf.read(info)
+
+    @contextmanager
+    def _read_errors(self, archive_file: str) -> Generator[None]:
+        """Convert failures while reading archive_file to ArchiverReadError."""
         try:
-            with ZipFile(self.path, mode="r") as zf:
-                info = zf.getinfo(archive_file)
-                # zipfile never decompresses past the recorded file_size.
-                self._check_size(archive_file, info.file_size, self._resolve_max_size(max_size))
-                return zf.read(info)
+            yield
         except BadZipfile as e:
             self._handle_error("read", archive_file, e)
             msg = f"Corrupt ZIP file: {e}"
@@ -312,7 +337,7 @@ class ZipArchiver(Archiver):
         Args:
             other_archive: Source archive to copy from. Can be any Archiver
                           implementation (ZIP, RAR, etc.) that supports the
-                          read_file() and get_filename_list() methods.
+                          iter_files() and get_filename_list() methods.
 
         Returns:
             True if all files were successfully copied, False if any error
@@ -344,11 +369,9 @@ class ZipArchiver(Archiver):
                 self._atomic_replace() as out_path,
                 ZipFile(out_path, mode="w", allowZip64=True) as zout,
             ):
-                for filename in source_files:
-                    data = other_archive.read_file(filename)
-                    if data is not None:
-                        compress_type = self._compress_type(filename)
-                        zout.writestr(filename, data, compress_type=compress_type, compresslevel=9)
+                for filename, data in other_archive.iter_files(source_files):
+                    compress_type = self._compress_type(filename)
+                    zout.writestr(filename, data, compress_type=compress_type, compresslevel=9)
         except (ArchiverReadError, rarfile.BadRarFile, BadZipfile, OSError) as e:
             self._handle_error("copy", str(other_archive.path), e)
             return False

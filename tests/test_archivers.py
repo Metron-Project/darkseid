@@ -6,6 +6,7 @@ import io
 import tarfile
 import tempfile
 import zipfile
+from functools import partial
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -1363,6 +1364,7 @@ def test_tar_copy_from_archive_failure_leaves_original(sample_tar_path):
     source = Mock()
     source.get_filename_list.return_value = ["a.jpg", "b.jpg"]
     source.read_file.side_effect = [b"a", ArchiverReadError("corrupt")]
+    source.iter_files = partial(Archiver.iter_files, source)
 
     assert TarArchiver(sample_tar_path).copy_from_archive(source) is False
     assert sample_tar_path.read_bytes() == original
@@ -1538,6 +1540,7 @@ def test_copy_from_archive_skips_unsafe_names(temp_dir, archiver_class, filename
     source.path = temp_dir / "source.cbr"
     source.get_filename_list.return_value = SAFE_COPY_NAMES + UNSAFE_COPY_NAMES
     source.read_file.side_effect = lambda name: name.encode()
+    source.iter_files = partial(Archiver.iter_files, source)
 
     out_path = temp_dir / filename
     assert archiver_class(out_path).copy_from_archive(source) is True
@@ -1849,6 +1852,7 @@ def test_zip_copy_from_archive_failure_leaves_target_untouched(temp_dir, error, 
     source = Mock(path=Path("source.cbr"))
     source.get_filename_list.return_value = ["page1.jpg", "page2.jpg"]
     source.read_file.side_effect = [b"data", error]
+    source.iter_files = partial(Archiver.iter_files, source)
 
     assert ZipArchiver(target).copy_from_archive(source) is False
 
@@ -1865,3 +1869,149 @@ def test_zip_copy_from_archive_replaces_existing_contents(sample_tar_path, temp_
     assert ZipArchiver(target).copy_from_archive(source) is True
 
     assert sorted(ZipArchiver(target).get_filename_list()) == source.get_filename_list()
+
+
+# Reading several files with iter_files()
+ITER_FILES = {"b.jpg": b"bbb", "a.jpg": b"a" * 50, "empty.txt": b"", "dir/c.jpg": b"cc"}
+
+
+@pytest.fixture(params=["cbz", "cbt", "tar.gz", "cb7"])
+def iter_archiver(request, temp_dir):
+    """Create an archiver of each bulk-reading type holding ITER_FILES."""
+    path = temp_dir / f"iter.{request.param}"
+    if request.param == "cbz":
+        with zipfile.ZipFile(path, "w") as zf:
+            for name, data in ITER_FILES.items():
+                zf.writestr(name, data)
+        return ZipArchiver(path)
+    if request.param == "cb7":
+        with py7zr.SevenZipFile(path, "w") as zf:
+            for name, data in ITER_FILES.items():
+                zf.writestr(data, name)
+        return SevenZipArchiver(path)
+    with tarfile.open(path, "w:gz" if request.param == "tar.gz" else "w") as tf:
+        for name, data in ITER_FILES.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    return TarArchiver(path)
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        list(ITER_FILES),
+        sorted(ITER_FILES, reverse=True),
+        ["dir/c.jpg"],
+        ["empty.txt"],
+        ["b.jpg", "a.jpg", "b.jpg"],
+        [],
+    ],
+)
+@pytest.mark.parametrize("batch_size", [1, 53, 1024])
+def test_iter_files_yields_contents_in_requested_order(
+    iter_archiver, names, batch_size, monkeypatch
+):
+    """Every backend yields the requested files in order, however they are batched."""
+    monkeypatch.setattr(SevenZipArchiver, "_ITER_BATCH_SIZE", batch_size)
+
+    assert list(iter_archiver.iter_files(iter(names))) == [(n, ITER_FILES[n]) for n in names]
+
+
+def test_iter_files_missing_file(iter_archiver):
+    """A file that isn't in the archive raises the same error as read_file()."""
+    with pytest.raises(ArchiverReadError, match="File not found"):
+        list(iter_archiver.iter_files(["a.jpg", "missing.jpg"]))
+
+
+def test_iter_files_enforces_max_read_size(iter_archiver, monkeypatch):
+    """Files larger than MAX_READ_SIZE are refused."""
+    monkeypatch.setattr(Archiver, "MAX_READ_SIZE", 10)
+
+    assert list(iter_archiver.iter_files(["b.jpg"])) == [("b.jpg", b"bbb")]
+    with pytest.raises(ArchiverFileTooLargeError):
+        list(iter_archiver.iter_files(["a.jpg"]))
+
+
+def test_iter_files_unreadable_archive(iter_archiver):
+    """A corrupt or missing archive raises ArchiverReadError."""
+    iter_archiver.path.write_bytes(b"not an archive")
+    with pytest.raises(ArchiverReadError):
+        list(iter_archiver.iter_files(["a.jpg"]))
+
+    iter_archiver.path.unlink()
+    with pytest.raises(ArchiverReadError):
+        list(iter_archiver.iter_files(["a.jpg"]))
+
+
+def test_seven_zip_iter_files_splits_batches_by_size(temp_dir, monkeypatch):
+    """Batches stay within the size limit, except for a single file larger than it."""
+    path = temp_dir / "batches.cb7"
+    with py7zr.SevenZipFile(path, "w") as zf:
+        for name, size in {"a": 4, "b": 6, "c": 1, "d": 20, "e": 1}.items():
+            zf.writestr(b"x" * size, name)
+    monkeypatch.setattr(SevenZipArchiver, "_ITER_BATCH_SIZE", 10)
+    archiver = SevenZipArchiver(path)
+
+    extract = archiver._extract_files  # noqa: SLF001
+    with patch.object(archiver, "_extract_files", wraps=extract) as mock_extract:
+        assert [name for name, _ in archiver.iter_files("abcde")] == list("abcde")
+
+    batches = [[info.filename for info in call.args[1]] for call in mock_extract.call_args_list]
+    assert batches == [["a", "b"], ["c"], ["d"], ["e"]]
+
+
+@pytest.mark.filterwarnings("ignore:Duplicate name")
+def test_seven_zip_write_keeps_data_of_duplicate_names(temp_dir):
+    """Rewriting an archive that repeats a file name doesn't empty that file."""
+    path = temp_dir / "duplicates.cb7"
+    with py7zr.SevenZipFile(path, "w") as zf:
+        zf.writestr(b"one", "a.jpg")
+        zf.writestr(b"two", "a.jpg")
+    archiver = SevenZipArchiver(path)
+
+    assert archiver.write_file("ComicInfo.xml", b"<ComicInfo/>")
+
+    assert archiver.read_file("a.jpg") == b"one"
+
+
+@pytest.mark.filterwarnings("ignore:Duplicate name")
+@pytest.mark.parametrize(
+    "names",
+    [
+        ["a.jpg", "a.jpg_0", "a.jpg"],
+        ["a.jpg", "a.jpg", "a.jpg_0"],
+        ["a.jpg_0", "a.jpg", "a.jpg"],
+        ["a.jpg", "a.jpg", "a.jpg", "a.jpg_0", "a.jpg_0", "a.jpg_1", "a.jpg_0_0", "b.jpg"],
+    ],
+)
+def test_seven_zip_duplicate_names_do_not_replace_other_files(temp_dir, names):
+    """py7zr extracts a repeated a.jpg as a.jpg_0, which mustn't replace a real a.jpg_0."""
+    path = temp_dir / "clash.cb7"
+    with py7zr.SevenZipFile(path, "w") as zf:
+        for i, name in enumerate(names):
+            zf.writestr(f"{i}:{name}", name)
+    expected = {name: f"{names.index(name)}:{name}".encode() for name in names}
+    archiver = SevenZipArchiver(path)
+
+    assert dict(archiver.iter_files(expected)) == expected
+    assert {name: archiver.read_file(name) for name in expected} == expected
+
+    assert archiver.write_file("ComicInfo.xml", b"<ComicInfo/>")
+    assert {name: archiver.read_file(name) for name in expected} == expected
+
+
+@pytest.mark.filterwarnings("ignore:Duplicate name")
+def test_seven_zip_size_limit_uses_the_copy_that_is_read(temp_dir, monkeypatch):
+    """With a repeated name, only the size of the first copy, which is read, matters."""
+    monkeypatch.setattr(Archiver, "MAX_READ_SIZE", 10)
+    small, large = b"small", b"x" * 100
+    for name, contents in {"ok.cb7": (small, large), "too_large.cb7": (large, small)}.items():
+        with py7zr.SevenZipFile(temp_dir / name, "w") as zf:
+            for data in contents:
+                zf.writestr(data, "a.jpg")
+
+    archiver = SevenZipArchiver(temp_dir / "ok.cb7")
+    assert list(archiver.iter_files(["a.jpg"])) == [("a.jpg", small)]
+    with pytest.raises(ArchiverFileTooLargeError):
+        list(SevenZipArchiver(temp_dir / "too_large.cb7").iter_files(["a.jpg"]))

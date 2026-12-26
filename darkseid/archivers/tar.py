@@ -42,12 +42,13 @@ import io
 import logging
 import tarfile
 import time
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Final, Literal
 
 from darkseid.archivers.archiver import Archiver, ArchiverReadError
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable
+    from collections.abc import Collection, Generator, Iterable, Iterator
     from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -163,24 +164,48 @@ class TarArchiver(Archiver):
             ArchiverReadError: If the file cannot be read from the archive.
 
         """
+        with (
+            self._read_errors(archive_file),
+            tarfile.open(self._path, mode=self._read_mode()) as tar,
+        ):
+            return self._read_member(tar, archive_file, self._resolve_max_size(max_size))
+
+    def iter_files(self, filenames: Iterable[str]) -> Iterator[tuple[str, bytes]]:
+        """Read several files, opening and scanning the TAR archive only once.
+
+        See Archiver.iter_files() for the full contract.
+        """
+        with self._read_errors("<open>"):
+            archive = tarfile.open(self._path, mode=self._read_mode())  # noqa: SIM115
+        with archive as tar:
+            for filename in filenames:
+                with self._read_errors(filename):
+                    data = self._read_member(tar, filename, self.MAX_READ_SIZE)
+                yield filename, data
+
+    def _read_member(self, tar: tarfile.TarFile, archive_file: str, max_size: int) -> bytes:
+        """Read a regular file from an open TAR archive, refusing one larger than max_size."""
+        member = tar.getmember(archive_file)
+        if not member.isfile():
+            msg = f"'{archive_file}' is not a regular file"
+            raise ArchiverReadError(msg)
+
+        self._check_size(archive_file, member.size, max_size)
+        file_obj = tar.extractfile(member)
+        if file_obj is None:
+            msg = f"Cannot extract file: {archive_file}"
+            raise ArchiverReadError(msg)
+
+        return file_obj.read()
+
+    @contextmanager
+    def _read_errors(self, archive_file: str) -> Generator[None]:
+        """Convert failures while reading archive_file to ArchiverReadError."""
         try:
-            try:
-                with tarfile.open(self._path, mode=self._read_mode()) as tar:
-                    member = tar.getmember(archive_file)
-                    if not member.isfile():
-                        msg = f"'{archive_file}' is not a regular file"
-                        raise ArchiverReadError(msg)
-
-                    self._check_size(archive_file, member.size, self._resolve_max_size(max_size))
-                    file_obj = tar.extractfile(member)
-                    if file_obj is None:
-                        msg = f"Cannot extract file: {archive_file}"
-                        raise ArchiverReadError(msg)
-
-                    return file_obj.read()
-            except KeyError as err:
-                msg = f"File not found in archive: {archive_file}"
-                raise ArchiverReadError(msg) from err
+            yield
+        except KeyError as e:
+            msg = f"File not found in archive: {archive_file}"
+            raise ArchiverReadError(msg) from e
         except (tarfile.TarError, OSError) as e:
             self._handle_error("read", archive_file, e)
             msg = f"Failed to read file '{archive_file}': {e}"
@@ -345,9 +370,8 @@ class TarArchiver(Archiver):
             if not source_files:
                 return True  # Nothing to copy
 
-            # Read source files lazily so only one is held in memory at a time
-            new_files = ((filename, other_archive.read_file(filename)) for filename in source_files)
-            self._rewrite(set(source_files), new_files)
+            # Source files are read lazily rather than all being held in memory
+            self._rewrite(set(source_files), other_archive.iter_files(source_files))
         except Exception as e:  # noqa: BLE001 - convert any source or TAR failure to a bool result
             self._handle_error("copy_from_archive", str(other_archive.path), e)
             return False
