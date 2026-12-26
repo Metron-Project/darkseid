@@ -113,8 +113,9 @@ def get_recursive_filelist(path_list: list[Path]) -> list[Path]:
         if path.is_dir():
             for extension in (CBZ, CBR, CBT, CB7, PDF):
                 found = list(path.rglob(f"*{extension}"))
-                # Only check the format if there are files, as that can be slow for CB7 and PDF
-                if found and ArchiverFactory.is_supported(found[0]):
+                # Only check the format if there are files, as that can be slow for CB7 and PDF.
+                # A file named just ".cbz" has no suffix, so don't use one from found.
+                if found and ArchiverFactory.is_supported(Path(f"comic{extension}")):
                     filelist.extend(found)
         elif path.exists():  # Only add existing files
             filelist.append(path)

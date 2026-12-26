@@ -3,6 +3,8 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import pytest
+
 from darkseid.utils import (
     DataSources,
     get_issue_id_from_note,
@@ -130,6 +132,18 @@ def test_get_recursive_filelist_with_files():
         assert len(result) == 5
         assert all(path.suffix in [".cbz", ".cbr", ".cbt", ".cb7"] for path in result)
         assert result == sorted(result)
+
+
+@pytest.mark.parametrize("extension", [".cbz", ".cbr", ".cbt"])
+def test_get_recursive_filelist_file_named_as_extension(tmp_path, monkeypatch, extension):
+    """A file named just ".cbz" doesn't hide the other comics, even if it's found first."""
+    files = [tmp_path / extension, tmp_path / f"a{extension}"]
+    for file in files:
+        file.touch()
+    monkeypatch.setattr(
+        Path, "rglob", lambda _, pattern: iter(files if pattern == f"*{extension}" else [])
+    )
+    assert get_recursive_filelist([tmp_path]) == sorted(files)
 
 
 def test_get_recursive_filelist_with_single_file():

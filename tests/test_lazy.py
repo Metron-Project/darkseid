@@ -6,7 +6,7 @@ import zipfile
 
 import pytest
 
-from darkseid._lazy import LazyModule, can_import
+from darkseid._lazy import LazyModule
 
 
 def _run(code):
@@ -111,7 +111,7 @@ def test_broken_optional_module_disables_its_format(tmp_path, optional):
     setup = f"sys.path.insert(0, {str(tmp_path)!r})"
     result, logged = _support_report(tmp_path, setup, optional)
     assert result == str([False] * 9)
-    assert logged == [f"LOG '{module}' is installed but can't be imported"]
+    assert logged == [f"LOG '{module}' is installed but can't be used"]
 
 
 @pytest.mark.parametrize("optional", OPTIONAL)
@@ -157,25 +157,64 @@ print(type(ArchiverFactory.create_archiver(Path("a.pdf"))).__name__ != "ZipArchi
     assert _run(code).splitlines() == ["ZipArchiver False", "True"]
 
 
+def test_py7zr_without_io_disables_cb7(tmp_path):
+    """Versions of py7zr before 1.0 lack py7zr.io, which darkseid needs."""
+    package = tmp_path / "py7zr"
+    package.mkdir()
+    (package / "__init__.py").write_text("class SevenZipFile: pass")
+    setup = f"sys.path.insert(0, {str(tmp_path)!r})"
+    result, logged = _support_report(tmp_path, setup, OPTIONAL[0])
+    assert result == str([False] * 9)
+    assert logged == ["LOG 'py7zr' is installed but can't be used"]
+
+
+def test_stubbed_module_counts_as_working():
+    """A stub in sys.modules, as test suites use, is accepted although it has no spec."""
+    code = """
+import sys, types
+sys.modules["pymupdf"] = types.ModuleType("pymupdf")
+from darkseid.archivers import ArchiverFactory
+print(".pdf" in ArchiverFactory.get_supported_extensions())
+"""
+    assert _run(code) == "True"
+
+
+def test_broken_xmlschema_is_not_reported_as_invalid_metadata(tmp_path):
+    """A required module that can't be imported raises instead of failing validation."""
+    (tmp_path / "xmlschema.py").write_text('raise ImportError("missing dependency")')
+    code = f"""
+import sys
+sys.path.insert(0, {str(tmp_path)!r})
+from darkseid.validate import SchemaVersion, ValidateMetadata
+validator = ValidateMetadata(b"<ComicInfo/>")
+for check in (
+    validator.validate,
+    validator.validate_all,
+    lambda: validator.get_validation_errors(SchemaVersion.COMIC_INFO_V2),
+    lambda: ValidateMetadata.load_schema(SchemaVersion.COMIC_INFO_V2),
+):
+    try:
+        print("returned", check())
+    except ImportError as e:
+        print(e)
+"""
+    assert _run(code).splitlines() == ["missing dependency"] * 4
+
+
 def test_lazy_module_loads_on_first_use():
     """The module is imported when an attribute is needed, not before."""
     code = """
 import sys
 from darkseid._lazy import LazyModule
-module = LazyModule("wave")
-print("wave" in sys.modules, module.open.__name__, "wave" in sys.modules)
+module = LazyModule("xmlschema")
+print("xmlschema" in sys.modules, module.XMLSchema11.__name__, "xmlschema" in sys.modules)
 """
-    assert _run(code) == "False open True"
+    assert _run(code) == "False XMLSchema11 True"
 
 
-def test_lazy_module_missing():
+def test_lazy_module_missing(monkeypatch):
     """A missing module raises ImportError when it is used."""
-    module = LazyModule("darkseid_no_such_module")
+    monkeypatch.setitem(sys.modules, "xmlschema", None)
+    module = LazyModule("xmlschema")
     with pytest.raises(ImportError):
         _ = module.anything
-
-
-def test_can_import():
-    """Only modules that can be imported count."""
-    assert can_import("json")
-    assert not can_import("darkseid_no_such_module")

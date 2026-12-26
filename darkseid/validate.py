@@ -177,6 +177,9 @@ class ValidateMetadata:
         Returns:
             The compiled schema, or None if it is unavailable. Failures aren't cached.
 
+        Raises:
+            ImportError: If xmlschema can't be imported.
+
         """
         if schema_version in cls._schema_cache:
             return cls._schema_cache[schema_version]
@@ -189,11 +192,12 @@ class ValidateMetadata:
         if schema_path is None:
             return None
 
+        # Outside the try, so that a broken xmlschema isn't mistaken for invalid metadata
+        schema_class = getattr(xmlschema, config["schema_class"])
         try:
             # Metadata comes from untrusted archives, so always parse it with xmlschema's
             # SafeXMLParser (which forbids entities) rather than relying on the
             # platform's expat build to limit entity expansion.
-            schema_class = getattr(xmlschema, config["schema_class"])
             schema = schema_class(schema_path, defuse="always")
         except Exception:
             logger.exception(f"Failed to load schema {schema_version}")
