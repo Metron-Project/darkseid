@@ -158,10 +158,11 @@ class PdfArchiver(Archiver):
 
         """
         try:
-            doc = pymupdf.open(self.path)
-        except ImportError as e:
+            open_document = pymupdf.open  # Imports PyMuPDF if this is its first use
+        except Exception as e:  # A broken install can raise anything, such as OSError
             msg = f"PyMuPDF can't be imported: {e}"
             raise ArchiverReadError(msg) from e
+        doc = open_document(self.path)
         try:
             yield doc
         finally:

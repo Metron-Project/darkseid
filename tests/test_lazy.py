@@ -103,22 +103,24 @@ def test_missing_optional_module_disables_its_format(tmp_path, optional):
     assert logged == []
 
 
+@pytest.mark.parametrize("error", ["ImportError", "OSError"])
 @pytest.mark.parametrize("optional", OPTIONAL)
-def test_broken_optional_module_disables_its_format(tmp_path, optional):
+def test_broken_optional_module_disables_its_format(tmp_path, optional, error):
     """A module that is installed but can't be imported is the same as a missing one."""
     module = optional[0]
-    (tmp_path / f"{module}.py").write_text('raise ImportError("missing native library")')
+    (tmp_path / f"{module}.py").write_text(f'raise {error}("missing native library")')
     setup = f"sys.path.insert(0, {str(tmp_path)!r})"
     result, logged = _support_report(tmp_path, setup, optional)
     assert result == str([False] * 9)
     assert logged == [f"LOG '{module}' is installed but can't be used"]
 
 
+@pytest.mark.parametrize("error", ["ImportError", "OSError"])
 @pytest.mark.parametrize("optional", OPTIONAL)
-def test_archiver_used_directly_with_broken_module(tmp_path, optional):
+def test_archiver_used_directly_with_broken_module(tmp_path, optional, error):
     """An archiver created without the factory still fails in the documented ways."""
     module, extension, submodule, archiver, _ = optional
-    (tmp_path / f"{module}.py").write_text('raise ImportError("missing native library")')
+    (tmp_path / f"{module}.py").write_text(f'raise {error}("missing native library")')
     comic = tmp_path / f"comic.{extension}"
     comic.write_bytes(b"data")
     code = f"""

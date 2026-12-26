@@ -79,7 +79,7 @@ def can_import(name: str) -> bool:
     """
     try:
         _LOADERS[name]()
-    except ImportError as e:
+    except Exception as e:  # A broken module can raise anything, such as OSError
         # If another module is the one that's missing, this one is installed but broken
         if not (isinstance(e, ModuleNotFoundError) and e.name == name):
             logger.warning("'%s' is installed but can't be used", name, exc_info=True)
