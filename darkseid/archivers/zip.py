@@ -302,12 +302,12 @@ class ZipArchiver(Archiver):
 
         Creates a new ZIP archive containing all files from the source archive.
         This completely replaces the current ZIP file's contents. If the source
-        can't be listed, the ZIP file is left untouched; if copying fails after
-        that, the incomplete ZIP file is deleted.
+        can't be listed or copying fails part way through, an existing ZIP file is
+        left untouched and no incomplete ZIP file is left behind.
 
         Files are copied with appropriate compression: image files are stored
-        uncompressed while other files are compressed using deflate. Bad or
-        corrupted files in the source archive are skipped with a warning.
+        uncompressed while other files are compressed using deflate. A bad or
+        corrupted file in the source archive fails the whole copy.
 
         Args:
             other_archive: Source archive to copy from. Can be any Archiver
@@ -316,16 +316,13 @@ class ZipArchiver(Archiver):
 
         Returns:
             True if all files were successfully copied, False if any error
-                occurred during the copy operation. Partial failures result in
-                cleanup of the incomplete archive.
+                occurred during the copy operation.
 
         Note:
-            - Creates a new ZIP file, replacing any existing content
+            - Replaces any existing ZIP file only once the copy is complete
             - Automatically selects compression based on file type
-            - Skips corrupted files with warnings
             - Skips files with unsafe names (absolute paths, drive letters or
               '..' components) with warnings
-            - Performs cleanup on partial failures
             - Uses ZIP64 format for large archives
 
         Examples:
@@ -343,45 +340,20 @@ class ZipArchiver(Archiver):
             return False
 
         try:
-            with ZipFile(self.path, mode="w", allowZip64=True) as zout:
-                filename = ""
-                try:
-                    for filename in source_files:
-                        data = other_archive.read_file(filename)
-                        if data is not None:
-                            compress_type = self._compress_type(filename)
-                            zout.writestr(
-                                filename, data, compress_type=compress_type, compresslevel=9
-                            )
-                except (ArchiverReadError, rarfile.BadRarFile) as e:
-                    logger.warning("Skipping bad file %s: %s", filename, e)
-                    self._cleanup_partial_file()
-                    return False
-        except (BadZipfile, OSError) as e:
-            self._cleanup_partial_file()
+            with (
+                self._atomic_replace() as out_path,
+                ZipFile(out_path, mode="w", allowZip64=True) as zout,
+            ):
+                for filename in source_files:
+                    data = other_archive.read_file(filename)
+                    if data is not None:
+                        compress_type = self._compress_type(filename)
+                        zout.writestr(filename, data, compress_type=compress_type, compresslevel=9)
+        except (ArchiverReadError, rarfile.BadRarFile, BadZipfile, OSError) as e:
             self._handle_error("copy", str(other_archive.path), e)
             return False
         else:
             return True
         finally:
-            # The ZIP file was replaced or deleted, so its old listing no longer applies.
+            # The ZIP file may have been replaced, so its old listing no longer applies.
             self.invalidate_cache()
-
-    def _cleanup_partial_file(self) -> None:
-        """Remove partially created archive file.
-
-        Removes the archive file if it exists, typically called when an
-        operation fails partway through to prevent leaving corrupted or
-        incomplete archives.
-
-        Note:
-            - Silently continues if the file doesn't exist
-            - Logs warnings for removal failures
-            - Used internally for error recovery
-
-        """
-        if self.path.exists():
-            try:
-                self.path.unlink()
-            except OSError as e:
-                logger.warning("Could not remove partial file %s: %s", self.path, e)

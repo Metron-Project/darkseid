@@ -545,7 +545,7 @@ class Comic:
         if index < 0:
             return None
 
-        page_list = self.get_page_name_list()
+        page_list = self._get_sorted_page_list()
         return page_list[index] if index < len(page_list) else None
 
     @staticmethod
@@ -584,11 +584,15 @@ class Comic:
             - Natural sorting ensures proper ordering (e.g., page10.jpg comes after page2.jpg)
             - Sorted and unsorted results are cached separately, so the order returned
               always matches ``sort_list`` regardless of call order
+            - The list is a copy, so changing it doesn't affect the comic
 
         """
         if not sort_list:
-            return self._get_unsorted_page_list()
+            return list(self._get_unsorted_page_list())
+        return list(self._get_sorted_page_list())
 
+    def _get_sorted_page_list(self) -> list[str]:
+        """Get the image filenames in natural order, cached after the first read."""
         if self._cache.page_list is None:
             self._cache.page_list = natsorted(self._get_unsorted_page_list(), alg=ns.IGNORECASE)
         return self._cache.page_list
@@ -621,7 +625,7 @@ class Comic:
 
         """
         if self._cache.page_count is None:
-            self._cache.page_count = len(self.get_page_name_list())
+            self._cache.page_count = len(self._get_unsorted_page_list())
         return self._cache.page_count
 
     def read_metadata(self, metadata_format: MetadataFormat, *, strict: bool = False) -> Metadata:

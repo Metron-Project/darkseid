@@ -2136,3 +2136,25 @@ def test_successful_write_leaves_caller_metadata_unchanged(tmp_path):
     written = comic.read_metadata(MetadataFormat.COMIC_INFO, strict=True)
     assert written.page_count == 1
     assert written.pages[0]["ImageSize"] == "10"
+
+
+@pytest.mark.parametrize("sort_list", [True, False])
+def test_changing_page_name_list_does_not_affect_comic(sample_cbz_file, sort_list):
+    """The returned list is a copy, so callers can't corrupt the cached page list."""
+    comic = Comic(sample_cbz_file)
+    comic.get_page_name_list(sort_list=sort_list).clear()
+
+    assert comic.get_page_name_list(sort_list=sort_list) == ["page001.jpg", "page002.jpg"]
+    assert comic.get_page_name(0) == "page001.jpg"
+    assert comic.get_number_of_pages() == 2
+
+
+def test_failed_export_as_zip_keeps_existing_target(sample_seven_zip_path, sample_cbz_file):
+    """A failed export must not delete or change a file already at the target path."""
+    original = sample_cbz_file.read_bytes()
+    comic = Comic(sample_seven_zip_path)
+
+    with patch.object(comic._archiver, "read_file", side_effect=ArchiverReadError("bad")):
+        assert comic.export_as_zip(sample_cbz_file) is False
+
+    assert sample_cbz_file.read_bytes() == original

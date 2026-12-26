@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import xml.etree.ElementTree as ET
-from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeGuard
 from xml.etree.ElementTree import ParseError
@@ -38,6 +37,7 @@ from darkseid.metadata.data_classes import (
 if TYPE_CHECKING:
     from collections.abc import Mapping
     from datetime import date
+    from decimal import Decimal
 
 # Constants
 EARLIEST_YEAR = 1900
@@ -775,14 +775,12 @@ class MetronInfo(BaseMetadataHandler):
 
         prices = []
         for item in prices_element:
-            if item.text:
-                try:
-                    amount = Decimal(item.text)
-                    country = item.attrib.get("country", DEFAULT_COUNTRY)
-                    currency = country_to_currency(country) or DEFAULT_CURRENCY
-                    prices.append(Price(amount, currency))
-                except (ValueError, TypeError):
-                    continue
+            amount = self._parse_decimal(item.text)
+            if amount is None:
+                continue
+            country = item.attrib.get("country", DEFAULT_COUNTRY)
+            currency = country_to_currency(country) or DEFAULT_CURRENCY
+            prices.append(Price(amount, currency))
         return prices
 
     def _parse_publisher_element(self, publisher_element: ET.Element | None) -> Publisher | None:
