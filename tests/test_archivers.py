@@ -2057,3 +2057,55 @@ def test_zip_damaged_file_raises_read_error(temp_dir, compression, offset):
     with pytest.raises(ArchiverReadError):
         list(archiver.iter_files(["b\u00e9.jpg"]))
     assert archiver.read_file("good.jpg") == b"good"
+
+
+def _page_size(data):
+    """Get the width and height from a PNG's header."""
+    return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+
+
+@pytest.fixture
+def make_pdf(tmp_path):
+    """Create a PDF with one blank page of the given size in points."""
+
+    def _make(width, height):
+        path = tmp_path / "page.pdf"
+        with pymupdf.open() as doc:
+            doc.new_page(width=width, height=height)
+            doc.save(path)
+        return path
+
+    return _make
+
+
+@pytest.mark.skipif(not PYMUPDF_AVAILABLE, reason="pymupdf not installed")
+def test_pdf_page_within_render_limit_keeps_resolution(make_pdf, monkeypatch):
+    """A page that exactly fits the limit is rendered at the normal resolution."""
+    monkeypatch.setattr(PdfArchiver, "MAX_RENDER_SIZE", 200 * 400 * 3)
+    data = PdfArchiver(make_pdf(100, 200)).read_file("page_001.png")
+    assert _page_size(data) == (200, 400)
+
+
+@pytest.mark.skipif(not PYMUPDF_AVAILABLE, reason="pymupdf not installed")
+def test_pdf_enormous_page_rendered_smaller(make_pdf, monkeypatch, caplog):
+    """A page over the limit is scaled down to fit, keeping its shape."""
+    limit = 200 * 400 * 3
+    monkeypatch.setattr(PdfArchiver, "MAX_RENDER_SIZE", limit)
+    width, height = _page_size(PdfArchiver(make_pdf(1000, 2000)).read_file("page_001.png"))
+    assert limit * 0.9 < width * height * 3 <= limit
+    assert height / width == pytest.approx(2, abs=0.05)
+    assert "lower resolution" in caplog.text
+
+
+@pytest.mark.skipif(not PYMUPDF_AVAILABLE, reason="pymupdf not installed")
+def test_pdf_page_too_big_at_any_zoom(make_pdf, monkeypatch):
+    """A page that can't be scaled down enough is refused before it is rendered."""
+    path = make_pdf(3, 14000)
+    monkeypatch.setattr(PdfArchiver, "MAX_RENDER_SIZE", 30)
+
+    def _fail(*_args, **_kwargs):
+        pytest.fail("The page was rendered")
+
+    monkeypatch.setattr(pymupdf.Page, "get_pixmap", _fail)
+    with pytest.raises(ArchiverFileTooLargeError):
+        PdfArchiver(path).read_file("page_001.png")

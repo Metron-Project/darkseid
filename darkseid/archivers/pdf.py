@@ -29,27 +29,33 @@ Note:
 from __future__ import annotations
 
 import logging
+import math
 from contextlib import contextmanager, suppress
 from typing import TYPE_CHECKING, Any
 
-# Pyright treats the module as always bound; at runtime it's only used when available.
-if TYPE_CHECKING:
-    import pymupdf
+from darkseid._lazy import LazyModule, can_import
+from darkseid.archivers.archiver import Archiver, ArchiverReadError
 
-try:
-    import pymupdf
-
-    PYMUPDF_AVAILABLE = True
-except ImportError:
-    PYMUPDF_AVAILABLE = False
-
+# PyMuPDF is slow to import, so it's only loaded once a PDF is used.
 if TYPE_CHECKING:
     from collections.abc import Generator
     from pathlib import Path
 
-from darkseid.archivers.archiver import Archiver, ArchiverReadError
+    import pymupdf
+
+    PYMUPDF_AVAILABLE: bool
+else:
+    pymupdf = LazyModule("pymupdf")
 
 logger = logging.getLogger(__name__)
+
+
+def __getattr__(name: str) -> bool:
+    """Work out PYMUPDF_AVAILABLE when it is first used, since that imports pymupdf."""
+    if name == "PYMUPDF_AVAILABLE":
+        return can_import("pymupdf")
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)
 
 
 class PdfArchiver(Archiver):
@@ -86,6 +92,10 @@ class PdfArchiver(Archiver):
     # PDF coordinates are 72 units per inch, so the rendered resolution follows the zoom.
     PAGE_DPI = int(PAGE_ZOOM_FACTOR * 72)
     PAGE_NUMBER_PADDING = 3  # Zero-padding width (e.g., 001, 002)
+    # Most memory a rendered page may use before it's compressed to PNG. A tiny file can
+    # declare enormous pages, so bigger ones are rendered at a lower resolution to fit.
+    MAX_RENDER_SIZE = 256 * 1024 * 1024  # 256 MiB
+    _BYTES_PER_PIXEL = 3  # RGB without alpha
 
     def __init__(self, path: Path) -> None:
         """Initialize a PdfArchiver with the provided path.
@@ -145,11 +155,19 @@ class PdfArchiver(Archiver):
         Yields:
             pymupdf.Document: The opened PDF document.
 
+        Raises:
+            ArchiverReadError: If PyMuPDF is installed but can't be imported.
+
         Note:
             This ensures the PDF is properly closed even if an exception occurs.
 
         """
-        doc = pymupdf.open(self.path)
+        try:
+            open_document = pymupdf.open  # Imports PyMuPDF if this is its first use
+        except Exception as e:  # A broken install can raise anything, such as OSError
+            msg = f"PyMuPDF can't be imported: {e}"
+            raise ArchiverReadError(msg) from e
+        doc = open_document(self.path)
         try:
             yield doc
         finally:
@@ -196,6 +214,39 @@ class PdfArchiver(Archiver):
         finally:
             self.invalidate_cache()
 
+    def _render_matrix(self, archive_file: str, page: pymupdf.Page) -> pymupdf.Matrix:
+        """Get the scale to render a page at, keeping it within MAX_RENDER_SIZE.
+
+        Args:
+            archive_file: The page filename, for error messages.
+            page: The page to render.
+
+        Returns:
+            A matrix for PAGE_ZOOM_FACTOR, or a smaller zoom if the page is too big for it.
+
+        Raises:
+            ArchiverFileTooLargeError: If the page is too big at any usable zoom.
+
+        """
+        matrix = pymupdf.Matrix(self.PAGE_ZOOM_FACTOR, self.PAGE_ZOOM_FACTOR)
+        size = self._render_size(page, matrix)
+        if size > self.MAX_RENDER_SIZE:
+            # The size follows the square of the zoom. Aim a little low to allow for rounding.
+            zoom = self.PAGE_ZOOM_FACTOR * math.sqrt(self.MAX_RENDER_SIZE / size) * 0.99
+            matrix = pymupdf.Matrix(zoom, zoom)
+            self._check_size(archive_file, self._render_size(page, matrix), self.MAX_RENDER_SIZE)
+            logger.warning(
+                "Rendering '%s' from '%s' at a lower resolution because it is so big",
+                archive_file,
+                self.path,
+            )
+        return matrix
+
+    def _render_size(self, page: pymupdf.Page, matrix: pymupdf.Matrix) -> int:
+        """Calculate the bytes of memory a page needs when rendered with a matrix."""
+        area = (page.rect * matrix).irect
+        return area.width * area.height * self._BYTES_PER_PIXEL
+
     def _read_page(self, archive_file: str, max_size: int) -> bytes:
         """Read and render a page as PNG.
 
@@ -204,7 +255,8 @@ class PdfArchiver(Archiver):
             max_size: Maximum size in bytes of the rendered PNG.
 
         Returns:
-            PNG image data rendered at PAGE_DPI resolution.
+            PNG image data rendered at PAGE_DPI resolution, or lower if the page is so
+                big that it would exceed MAX_RENDER_SIZE.
 
         Raises:
             ArchiverReadError: If the page cannot be read or rendered.
@@ -219,19 +271,17 @@ class PdfArchiver(Archiver):
                     raise ArchiverReadError(msg)  # noqa: TRY301
 
                 page = doc[page_index]
-                # Render page to PNG at PAGE_DPI (PAGE_ZOOM_FACTOR x 72)
-                mat = pymupdf.Matrix(self.PAGE_ZOOM_FACTOR, self.PAGE_ZOOM_FACTOR)
-                pix = page.get_pixmap(matrix=mat)
+                pix = page.get_pixmap(matrix=self._render_matrix(archive_file, page))
                 data = pix.tobytes("png")
                 self._check_size(archive_file, len(data), max_size)
                 return data
 
+        except ArchiverReadError:  # Must come first: pymupdf may not be importable
+            raise
         except pymupdf.FileDataError as e:
             self._handle_error("read", archive_file, e)
             msg = f"Corrupt or invalid PDF file: {e}"
             raise ArchiverReadError(msg) from e
-        except ArchiverReadError:
-            raise
         except Exception as e:
             self._handle_error("read", archive_file, e)
             msg = f"Failed to read page from PDF: {e}"
@@ -266,12 +316,12 @@ class PdfArchiver(Archiver):
                 self._check_size(archive_file, len(data), max_size)
                 return data
 
+        except ArchiverReadError:  # Must come first: pymupdf may not be importable
+            raise
         except pymupdf.FileDataError as e:
             self._handle_error("read", archive_file, e)
             msg = f"Corrupt or invalid PDF file: {e}"
             raise ArchiverReadError(msg) from e
-        except ArchiverReadError:
-            raise
         except Exception as e:
             self._handle_error("read", archive_file, e)
             msg = f"Failed to read embedded file from PDF: {e}"
@@ -288,7 +338,8 @@ class PdfArchiver(Archiver):
 
         Returns:
             File data as bytes:
-                - For page files: PNG image data rendered at PAGE_DPI resolution
+                - For page files: PNG image data rendered at PAGE_DPI resolution, or
+                  lower for enormous pages
                 - For embedded files: Raw file content
 
         Raises:
@@ -440,7 +491,8 @@ class PdfArchiver(Archiver):
                 then embedded files such as 'ComicInfo.xml', sorted alphabetically.
 
         Raises:
-            ArchiverReadError: If the PDF is corrupt or invalid.
+            ArchiverReadError: If the PDF is corrupt or invalid, or PyMuPDF can't be
+                imported.
 
         """
         try:
@@ -449,6 +501,8 @@ class PdfArchiver(Archiver):
                     f"page_{i + 1:0{self.PAGE_NUMBER_PADDING}d}.png" for i in range(len(doc))
                 ]
                 return page_files + sorted(doc.embfile_names())
+        except ArchiverReadError:  # Must come first: pymupdf may not be importable
+            raise
         except pymupdf.FileDataError as e:
             msg = f"Corrupt or invalid PDF file: {e}"
             raise ArchiverReadError(msg) from e

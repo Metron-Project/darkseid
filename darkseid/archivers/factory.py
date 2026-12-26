@@ -33,27 +33,28 @@ Note:
 from pathlib import Path
 from typing import ClassVar
 
+from darkseid._lazy import can_import
 from darkseid.archivers.archiver import Archiver
-from darkseid.archivers.pdf import PYMUPDF_AVAILABLE, PdfArchiver
+from darkseid.archivers.pdf import PdfArchiver
 from darkseid.archivers.rar import RarArchiver
-from darkseid.archivers.sevenzip import PY7ZR_AVAILABLE, SevenZipArchiver
+from darkseid.archivers.sevenzip import SevenZipArchiver
 from darkseid.archivers.tar import TarArchiver
 from darkseid.archivers.zip import ZipArchiver
 from darkseid.constants import CB7, CBR, CBT, CBZ, PDF
 
 
 def _default_archiver_map() -> dict[str, type[Archiver]]:
-    """Return the built-in extension-to-archiver map, including installed optional formats."""
-    archiver_map: dict[str, type[Archiver]] = {
-        CBZ: ZipArchiver,
-        CBR: RarArchiver,
-        CBT: TarArchiver,
-    }
-    if PYMUPDF_AVAILABLE:
-        archiver_map[PDF] = PdfArchiver
-    if PY7ZR_AVAILABLE:
-        archiver_map[CB7] = SevenZipArchiver
-    return archiver_map
+    """Return the extension-to-archiver map for the formats that are always supported."""
+    return {CBZ: ZipArchiver, CBR: RarArchiver, CBT: TarArchiver}
+
+
+# Built-in formats that need an optional module, with the name of that module. They are kept
+# apart from the registered archivers so the slow import that checks whether the module works
+# only happens when someone asks about the format.
+_OPTIONAL_ARCHIVERS: dict[str, tuple[type[Archiver], str]] = {
+    PDF: (PdfArchiver, "pymupdf"),
+    CB7: (SevenZipArchiver, "py7zr"),
+}
 
 
 class UnknownArchiver(Archiver):
@@ -200,7 +201,8 @@ class ArchiverFactory:
     be extended at runtime by registering new archiver types.
 
     Attributes:
-        _ARCHIVER_MAP: Class variable mapping file extensions to archiver classes.
+        _ARCHIVER_MAP: Class variable mapping file extensions to archiver classes. The
+            formats in _OPTIONAL_ARCHIVERS are only here if they've been registered.
 
     Examples:
         Creating archivers for different file types:
@@ -229,6 +231,20 @@ class ArchiverFactory:
     """
 
     _ARCHIVER_MAP: ClassVar[dict[str, type[Archiver]]] = _default_archiver_map()
+
+    @classmethod
+    def _find_archiver(cls, extension: str) -> type[Archiver] | None:
+        """Find the archiver for a lowercase extension, or None if it isn't supported.
+
+        Registered archivers take priority over the built-in optional ones.
+        """
+        if archiver_class := cls._ARCHIVER_MAP.get(extension):
+            return archiver_class
+        if extension in _OPTIONAL_ARCHIVERS:
+            archiver_class, module = _OPTIONAL_ARCHIVERS[extension]
+            if can_import(module):
+                return archiver_class
+        return None
 
     @classmethod
     def create_archiver(cls, path: Path) -> Archiver:
@@ -260,8 +276,7 @@ class ArchiverFactory:
             >>> print(unknown_archiver.name())  # "Unknown"
 
         """
-        suffix = path.suffix.lower()
-        archiver_class = cls._ARCHIVER_MAP.get(suffix, UnknownArchiver)
+        archiver_class = cls._find_archiver(path.suffix.lower()) or UnknownArchiver
         return archiver_class(path)
 
     @classmethod
@@ -311,7 +326,12 @@ class ArchiverFactory:
 
         Returns a list of all file extensions that the factory can handle.
         This includes both built-in extensions and any extensions registered
-        via register_archiver().
+        via register_archiver(). PDF and CB7 are only included if the optional
+        dependency they need works.
+
+        Note:
+            The first call imports the optional dependencies to check them, which is
+            slow. Use is_supported() to check a single file.
 
         Returns:
             list[str]: Sorted list of supported file extensions, including the dot
@@ -327,7 +347,8 @@ class ArchiverFactory:
             >>> print(extensions)  # ['.cb7', '.cbr', '.cbz', '.rar'']
 
         """
-        return sorted(cls._ARCHIVER_MAP.keys())
+        optional = {ext for ext in _OPTIONAL_ARCHIVERS if cls._find_archiver(ext)}
+        return sorted(optional | cls._ARCHIVER_MAP.keys())
 
     @classmethod
     def is_supported(cls, path: Path) -> bool:
@@ -350,8 +371,7 @@ class ArchiverFactory:
             >>> ArchiverFactory.is_supported(Path("archive.7z"))   # True
 
         """
-        suffix = path.suffix.lower()
-        return suffix in cls._ARCHIVER_MAP
+        return cls._find_archiver(path.suffix.lower()) is not None
 
     @classmethod
     def clear_registry(cls) -> None:
