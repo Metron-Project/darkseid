@@ -824,3 +824,18 @@ def test_rewrite_with_pre_1900_dates_drops_stale_dates(metron_info):
 
     assert result.cover_date is None
     assert result.store_date is None
+
+
+@pytest.mark.parametrize("bad_price", ["n/a", "$3.99", " "])
+def test_invalid_price_is_skipped(bad_price):
+    """An unparsable price is dropped without losing the rest of the metadata."""
+    xml = (
+        "<MetronInfo><Series><Name>Foo</Name></Series><Prices>"
+        f'<Price country="US">{bad_price}</Price><Price country="CA">4.99</Price>'
+        "</Prices></MetronInfo>"
+    )
+
+    metadata = MetronInfo().metadata_from_string(xml)
+
+    assert metadata.series.name == "Foo"
+    assert metadata.prices == [Price(Decimal("4.99"), "CAD")]

@@ -1835,3 +1835,33 @@ def test_pdf_page_dpi_matches_rendered_resolution(temp_dir):
     page = Image.open(io.BytesIO(PdfArchiver(pdf_path).read_file("page_001.png")))
     assert page.size == (8 * PdfArchiver.PAGE_DPI, 10 * PdfArchiver.PAGE_DPI)
     assert PdfArchiver.PAGE_DPI == 144
+
+
+@pytest.mark.parametrize("error", [ArchiverReadError("bad"), rarfile.BadRarFile("bad"), OSError()])
+@pytest.mark.parametrize("target_exists", [True, False])
+def test_zip_copy_from_archive_failure_leaves_target_untouched(temp_dir, error, target_exists):
+    """A copy failing part way through keeps the old ZIP file and leaves no partial files."""
+    target = temp_dir / "target.cbz"
+    if target_exists:
+        with zipfile.ZipFile(target, "w") as zf:
+            zf.writestr("original.txt", "original")
+    before = {path: path.read_bytes() for path in temp_dir.iterdir()}
+    source = Mock(path=Path("source.cbr"))
+    source.get_filename_list.return_value = ["page1.jpg", "page2.jpg"]
+    source.read_file.side_effect = [b"data", error]
+
+    assert ZipArchiver(target).copy_from_archive(source) is False
+
+    assert {path: path.read_bytes() for path in temp_dir.iterdir()} == before
+
+
+def test_zip_copy_from_archive_replaces_existing_contents(sample_tar_path, temp_dir):
+    """A successful copy replaces everything in an existing ZIP file."""
+    target = temp_dir / "target.cbz"
+    with zipfile.ZipFile(target, "w") as zf:
+        zf.writestr("original.txt", "original")
+    source = TarArchiver(sample_tar_path)
+
+    assert ZipArchiver(target).copy_from_archive(source) is True
+
+    assert sorted(ZipArchiver(target).get_filename_list()) == source.get_filename_list()
