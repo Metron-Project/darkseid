@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, TypeGuard
 from xml.etree.ElementTree import ParseError
 
 from defusedxml.ElementTree import fromstring
-from xmlschema import XMLSchema11, XMLSchemaValidationError
+from xmlschema import XMLSchemaValidationError
 
 from darkseid.issue_string import IssueString
 from darkseid.metadata.base_handler import BaseMetadataHandler, XmlError
@@ -33,6 +33,7 @@ from darkseid.metadata.data_classes import (
     country_to_currency,
     currency_to_country,
 )
+from darkseid.validate import SchemaVersion, ValidateMetadata
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -154,12 +155,6 @@ class MetronInfo(BaseMetadataHandler):
     and manage various attributes related to comic series, genres, and roles.
     """
 
-    def __init__(self) -> None:
-        """Initialize the MetronInfo instance."""
-        self._schema_path = (
-            Path(__file__).parent.parent / "schemas" / "MetronInfo" / "v1_2" / "MetronInfo.xsd"
-        )
-
     def metadata_from_string(self, xml_string: str) -> Metadata:
         """Convert an XML string to a Metadata object.
 
@@ -232,8 +227,11 @@ class MetronInfo(BaseMetadataHandler):
         """
         root = self._require_root(tree)
         xml_bytes = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+        schema = ValidateMetadata.load_schema(SchemaVersion.METRON_INFO_V1_2)
+        if schema is None:
+            msg = "Failed to validate XML: the MetronInfo schema could not be loaded"
+            raise XmlError(msg)
         try:
-            schema = XMLSchema11(self._schema_path)
             schema.validate(xml_bytes)
         except XMLSchemaValidationError as e:
             msg = f"Failed to validate XML: {e!r}"

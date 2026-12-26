@@ -2,6 +2,7 @@
 """Tests for validate.py module using function-based pytest approach."""
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -9,6 +10,13 @@ import pytest
 from xmlschema import XMLSchema10, XMLSchema11
 
 from darkseid.validate import SchemaVersion, ValidateMetadata, ValidationError
+
+
+@pytest.fixture(autouse=True)
+def empty_schema_cache():
+    """Give each test an empty schema cache, restoring the shared one afterwards."""
+    with patch.dict(ValidateMetadata._schema_cache, clear=True):
+        yield
 
 
 # Test data fixtures
@@ -83,8 +91,6 @@ def test_validate_metadata_init_success(valid_xml_bytes):
     """Test successful ValidateMetadata initialization."""
     validator = ValidateMetadata(valid_xml_bytes)
     assert validator.xml == valid_xml_bytes
-    assert isinstance(validator._schema_cache, dict)
-    assert len(validator._schema_cache) == 0
 
 
 def test_validate_metadata_init_empty_xml():
@@ -466,3 +472,50 @@ def test_validate_reports_oldest_metron_info_version(series_xml, expected):
     """Test MetronInfo documents report the oldest schema version they conform to."""
     xml = f"<?xml version='1.0' encoding='utf-8'?><MetronInfo>{series_xml}</MetronInfo>"
     assert ValidateMetadata(xml.encode()).validate() == expected
+
+
+# Schema cache tests
+def test_schemas_are_compiled_once_for_all_instances(valid_xml_bytes):
+    """Validating again with a new instance reuses the compiled schemas."""
+    first = ValidateMetadata(valid_xml_bytes).validate()
+    schemas = dict(ValidateMetadata._schema_cache)
+    assert schemas
+
+    with patch.object(ValidateMetadata, "_get_schema_path") as mock_get_path:
+        assert ValidateMetadata(valid_xml_bytes).validate() == first
+        mock_get_path.assert_not_called()
+
+    assert schemas == ValidateMetadata._schema_cache
+
+
+def test_failed_schema_load_is_not_cached():
+    """A schema that fails to load is tried again the next time."""
+    with patch.object(ValidateMetadata, "_get_schema_path", return_value=Path("missing.xsd")):
+        assert ValidateMetadata.load_schema(SchemaVersion.COMIC_INFO_V2) is None
+
+    assert ValidateMetadata.load_schema(SchemaVersion.COMIC_INFO_V2) is not None
+
+
+def test_shared_schemas_are_independent_of_earlier_documents(valid_xml_bytes, invalid_xml_bytes):
+    """Validating one document doesn't affect the result for the next."""
+    metron_info = b"<MetronInfo><Series><Name>Foo</Name></Series></MetronInfo>"
+    documents = [valid_xml_bytes, invalid_xml_bytes, metron_info, b"<ComicInfo><Bad/></ComicInfo>"]
+    expected = [
+        SchemaVersion.COMIC_INFO_V2,
+        SchemaVersion.UNKNOWN,
+        SchemaVersion.METRON_INFO_V1_1,
+        SchemaVersion.UNKNOWN,
+    ]
+
+    for _ in range(3):
+        assert [ValidateMetadata(xml).validate() for xml in documents] == expected
+
+
+def test_validate_from_several_threads(valid_xml_bytes):
+    """Threads can validate at the same time with the shared schemas."""
+    documents = [valid_xml_bytes, b"<ComicInfo><Bad/></ComicInfo>"] * 8
+
+    with ThreadPoolExecutor(4) as executor:
+        results = list(executor.map(lambda xml: ValidateMetadata(xml).validate(), documents))
+
+    assert results == [SchemaVersion.COMIC_INFO_V2, SchemaVersion.UNKNOWN] * 8

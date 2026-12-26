@@ -3,6 +3,7 @@ import xml.etree.ElementTree as ET
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -839,3 +840,14 @@ def test_invalid_price_is_skipped(bad_price):
 
     assert metadata.series.name == "Foo"
     assert metadata.prices == [Price(Decimal("4.99"), "CAD")]
+
+
+def test_write_xml_fails_when_schema_is_unavailable(metron_info, tmp_path):
+    """Nothing is written when the metadata can't be validated."""
+    filename = tmp_path / "MetronInfo.xml"
+    with (
+        patch("darkseid.metadata.metroninfo.ValidateMetadata.load_schema", return_value=None),
+        pytest.raises(XmlError, match="could not be loaded"),
+    ):
+        metron_info.write_xml(filename, Metadata(series=Series("Foo")))
+    assert not filename.exists()
