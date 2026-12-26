@@ -32,22 +32,19 @@ import logging
 from contextlib import contextmanager, suppress
 from typing import TYPE_CHECKING, Any
 
-# Pyright treats the module as always bound; at runtime it's only used when available.
-if TYPE_CHECKING:
-    import pymupdf
+from darkseid._lazy import LazyModule, is_installed
+from darkseid.archivers.archiver import Archiver, ArchiverReadError
 
-try:
-    import pymupdf
-
-    PYMUPDF_AVAILABLE = True
-except ImportError:
-    PYMUPDF_AVAILABLE = False
-
+# PyMuPDF is slow to import, so it's only loaded once a PDF is used.
 if TYPE_CHECKING:
     from collections.abc import Generator
     from pathlib import Path
 
-from darkseid.archivers.archiver import Archiver, ArchiverReadError
+    import pymupdf
+else:
+    pymupdf = LazyModule("pymupdf")
+
+PYMUPDF_AVAILABLE = is_installed("pymupdf")
 
 logger = logging.getLogger(__name__)
 

@@ -42,27 +42,21 @@ from collections import Counter
 from contextlib import suppress
 from typing import TYPE_CHECKING, ClassVar
 
-# Pyright treats the module as always bound; at runtime it's only used when available.
-if TYPE_CHECKING:
-    import py7zr
-    import py7zr.io
-
-try:
-    import py7zr
-    import py7zr.io
-
-    PY7ZR_AVAILABLE = True
-except ImportError:
-    PY7ZR_AVAILABLE = False
-
+from darkseid._lazy import LazyModule, is_installed
 from darkseid.archivers.archiver import Archiver, ArchiverReadError
 
+# py7zr is slow to import, so it's only loaded once a 7z archive is used.
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
     from pathlib import Path
 
+    import py7zr
+    import py7zr.io
     from py7zr import FileInfo, SevenZipFile
+else:
+    py7zr = LazyModule("py7zr")
 
+PY7ZR_AVAILABLE = is_installed("py7zr")
 
 logger = logging.getLogger(__name__)
 

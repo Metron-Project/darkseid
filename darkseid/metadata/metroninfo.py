@@ -10,8 +10,8 @@ from typing import TYPE_CHECKING, TypeGuard
 from xml.etree.ElementTree import ParseError
 
 from defusedxml.ElementTree import fromstring
-from xmlschema import XMLSchemaValidationError
 
+from darkseid._lazy import LazyModule
 from darkseid.issue_string import IssueString
 from darkseid.metadata.base_handler import BaseMetadataHandler, XmlError
 from darkseid.metadata.data_classes import (
@@ -35,10 +35,15 @@ from darkseid.metadata.data_classes import (
 )
 from darkseid.validate import SchemaVersion, ValidateMetadata
 
+# xmlschema is slow to import, so it's only loaded once something is validated.
 if TYPE_CHECKING:
     from collections.abc import Mapping
     from datetime import date
     from decimal import Decimal
+
+    import xmlschema
+else:
+    xmlschema = LazyModule("xmlschema")
 
 # Constants
 EARLIEST_YEAR = 1900
@@ -233,7 +238,7 @@ class MetronInfo(BaseMetadataHandler):
             raise XmlError(msg)
         try:
             schema.validate(xml_bytes)
-        except XMLSchemaValidationError as e:
+        except xmlschema.XMLSchemaValidationError as e:
             msg = f"Failed to validate XML: {e!r}"
             raise XmlError(msg) from e
 

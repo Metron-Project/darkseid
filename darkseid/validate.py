@@ -10,15 +10,19 @@ from contextlib import contextmanager
 from enum import Enum, auto, unique
 from importlib.resources import as_file, files
 from io import BytesIO
-from typing import TYPE_CHECKING, ClassVar, TypedDict
+from typing import TYPE_CHECKING, ClassVar, Literal, TypedDict
 
-from xmlschema import XMLResourceError, XMLSchema10, XMLSchema11, XMLSchemaValidationError
+from darkseid._lazy import LazyModule
 
+# xmlschema is slow to import, so it's only loaded once something is validated.
 if TYPE_CHECKING:
     from collections.abc import Generator
     from pathlib import Path
 
+    import xmlschema
     from xmlschema import XMLSchemaBase
+else:
+    xmlschema = LazyModule("xmlschema")
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +71,7 @@ class _SchemaConfig(TypedDict):
 
     module_path: str
     file_name: str
-    schema_class: type[XMLSchema10 | XMLSchema11]
+    schema_class: Literal["XMLSchema10", "XMLSchema11"]  # Name of the xmlschema class
 
 
 class ValidateMetadata:
@@ -82,22 +86,22 @@ class ValidateMetadata:
         SchemaVersion.COMIC_INFO_V1: {
             "module_path": "darkseid.schemas.ComicInfo.v1",
             "file_name": "ComicInfo.xsd",
-            "schema_class": XMLSchema10,
+            "schema_class": "XMLSchema10",
         },
         SchemaVersion.COMIC_INFO_V2: {
             "module_path": "darkseid.schemas.ComicInfo.v2",
             "file_name": "ComicInfo.xsd",
-            "schema_class": XMLSchema10,
+            "schema_class": "XMLSchema10",
         },
         SchemaVersion.METRON_INFO_V1_1: {
             "module_path": "darkseid.schemas.MetronInfo.v1_1",
             "file_name": "MetronInfo.xsd",
-            "schema_class": XMLSchema11,
+            "schema_class": "XMLSchema11",
         },
         SchemaVersion.METRON_INFO_V1_2: {
             "module_path": "darkseid.schemas.MetronInfo.v1_2",
             "file_name": "MetronInfo.xsd",
-            "schema_class": XMLSchema11,
+            "schema_class": "XMLSchema11",
         },
     }
 
@@ -189,7 +193,8 @@ class ValidateMetadata:
             # Metadata comes from untrusted archives, so always parse it with xmlschema's
             # SafeXMLParser (which forbids entities) rather than relying on the
             # platform's expat build to limit entity expansion.
-            schema = config["schema_class"](schema_path, defuse="always")
+            schema_class = getattr(xmlschema, config["schema_class"])
+            schema = schema_class(schema_path, defuse="always")
         except Exception:
             logger.exception(f"Failed to load schema {schema_version}")
             return None
@@ -227,10 +232,10 @@ class ValidateMetadata:
             try:
                 schema.validate(BytesIO(self.xml))
                 logger.debug(f"XML validated successfully against {schema_version}")
-            except XMLSchemaValidationError as e:
+            except xmlschema.XMLSchemaValidationError as e:
                 logger.debug(f"XML validation failed for {schema_version}: {e}")
                 return False
-            except XMLResourceError as e:
+            except xmlschema.XMLResourceError as e:
                 logger.debug(f"XML could not be parsed for {schema_version}: {e}")
                 return False
             except Exception:
@@ -297,9 +302,9 @@ class ValidateMetadata:
 
             try:
                 schema.validate(BytesIO(self.xml))
-            except XMLSchemaValidationError as e:
+            except xmlschema.XMLSchemaValidationError as e:
                 errors.append(str(e))
-            except XMLResourceError as e:
+            except xmlschema.XMLResourceError as e:
                 errors.append(f"Invalid XML: {e}")
             except Exception as e:  # noqa: BLE001 - report any schema library failure as an error
                 errors.append(f"Unexpected validation error: {e}")

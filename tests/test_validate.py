@@ -7,7 +7,6 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
-from xmlschema import XMLSchema10, XMLSchema11
 
 from darkseid.validate import SchemaVersion, ValidateMetadata, ValidationError
 
@@ -336,10 +335,10 @@ def test_schema_config_mapping(schema_version, expected_module, expected_file):
 @pytest.mark.parametrize(
     ("schema_version", "expected_class"),
     [
-        (SchemaVersion.COMIC_INFO_V1, XMLSchema10),
-        (SchemaVersion.COMIC_INFO_V2, XMLSchema10),
-        (SchemaVersion.METRON_INFO_V1_1, XMLSchema11),
-        (SchemaVersion.METRON_INFO_V1_2, XMLSchema11),
+        (SchemaVersion.COMIC_INFO_V1, "XMLSchema10"),
+        (SchemaVersion.COMIC_INFO_V2, "XMLSchema10"),
+        (SchemaVersion.METRON_INFO_V1_1, "XMLSchema11"),
+        (SchemaVersion.METRON_INFO_V1_2, "XMLSchema11"),
     ],
 )
 def test_schema_class_mapping(schema_version, expected_class):
