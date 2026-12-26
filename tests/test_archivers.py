@@ -1973,3 +1973,45 @@ def test_seven_zip_write_keeps_data_of_duplicate_names(temp_dir):
     assert archiver.write_file("ComicInfo.xml", b"<ComicInfo/>")
 
     assert archiver.read_file("a.jpg") == b"one"
+
+
+@pytest.mark.filterwarnings("ignore:Duplicate name")
+@pytest.mark.parametrize(
+    "names",
+    [
+        ["a.jpg", "a.jpg_0", "a.jpg"],
+        ["a.jpg", "a.jpg", "a.jpg_0"],
+        ["a.jpg_0", "a.jpg", "a.jpg"],
+        ["a.jpg", "a.jpg", "a.jpg", "a.jpg_0", "a.jpg_0", "a.jpg_1", "a.jpg_0_0", "b.jpg"],
+    ],
+)
+def test_seven_zip_duplicate_names_do_not_replace_other_files(temp_dir, names):
+    """py7zr extracts a repeated a.jpg as a.jpg_0, which mustn't replace a real a.jpg_0."""
+    path = temp_dir / "clash.cb7"
+    with py7zr.SevenZipFile(path, "w") as zf:
+        for i, name in enumerate(names):
+            zf.writestr(f"{i}:{name}", name)
+    expected = {name: f"{names.index(name)}:{name}".encode() for name in names}
+    archiver = SevenZipArchiver(path)
+
+    assert dict(archiver.iter_files(expected)) == expected
+    assert {name: archiver.read_file(name) for name in expected} == expected
+
+    assert archiver.write_file("ComicInfo.xml", b"<ComicInfo/>")
+    assert {name: archiver.read_file(name) for name in expected} == expected
+
+
+@pytest.mark.filterwarnings("ignore:Duplicate name")
+def test_seven_zip_size_limit_uses_the_copy_that_is_read(temp_dir, monkeypatch):
+    """With a repeated name, only the size of the first copy, which is read, matters."""
+    monkeypatch.setattr(Archiver, "MAX_READ_SIZE", 10)
+    small, large = b"small", b"x" * 100
+    for name, contents in {"ok.cb7": (small, large), "too_large.cb7": (large, small)}.items():
+        with py7zr.SevenZipFile(temp_dir / name, "w") as zf:
+            for data in contents:
+                zf.writestr(data, "a.jpg")
+
+    archiver = SevenZipArchiver(temp_dir / "ok.cb7")
+    assert list(archiver.iter_files(["a.jpg"])) == [("a.jpg", small)]
+    with pytest.raises(ArchiverFileTooLargeError):
+        list(SevenZipArchiver(temp_dir / "too_large.cb7").iter_files(["a.jpg"]))

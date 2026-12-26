@@ -2193,7 +2193,11 @@ def test_page_sizes_are_read_in_bulk(cb7_pages):
     assert _page_dimensions(comic) == [("10", "20"), ("20", "40"), ("30", "60"), ("40", "80")]
 
 
-def test_page_sizes_survive_one_unreadable_page(cb7_pages):
+@pytest.mark.parametrize(
+    "error",
+    [ArchiverReadError("bad"), RuntimeError("codec"), UnicodeDecodeError("utf-8", b"", 0, 1, "x")],
+)
+def test_page_sizes_survive_one_unreadable_page(cb7_pages, error):
     """When the bulk read fails, every page that can be read still gets its size."""
     comic = Comic(cb7_pages)
     metadata = Metadata(series=Series("Foo"))
@@ -2202,7 +2206,7 @@ def test_page_sizes_survive_one_unreadable_page(cb7_pages):
 
     def failing_read(name, max_size=None):
         if name == "page2.png":
-            raise ArchiverReadError(name)
+            raise error
         return read_file(name, max_size)
 
     with (

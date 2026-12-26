@@ -38,6 +38,7 @@ Examples:
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from contextlib import suppress
 from typing import TYPE_CHECKING, ClassVar
 
@@ -285,9 +286,10 @@ class SevenZipArchiver(Archiver):
             return
         try:
             with py7zr.SevenZipFile(self._path, mode="r") as archive:
-                infos = {info.filename: info for info in archive.list() if not info.is_directory}
+                infos = self._first_by_name(
+                    info for info in archive.list() if not info.is_directory
+                )
                 for batch in self._batch_files(requested, infos):
-                    archive.reset()  # py7zr can't extract twice without this
                     contents = self._extract_files(archive, [infos[name] for _, name in batch])
                     for filename, name in batch:
                         yield filename, contents[name]
@@ -332,6 +334,35 @@ class SevenZipArchiver(Archiver):
         if batch:
             yield batch
 
+    @staticmethod
+    def _first_by_name(infos: Iterable[FileInfo]) -> dict[str, FileInfo]:
+        """Map file names to entries, using the first of a repeated name as read_file() does."""
+        first: dict[str, FileInfo] = {}
+        for info in infos:
+            first.setdefault(info.filename, info)
+        return first
+
+    @staticmethod
+    def _split_clashing_names(archive: SevenZipFile, names: Iterable[str]) -> list[list[str]]:
+        """Split names into groups that can each be extracted together safely.
+
+        py7zr extracts the repeats of a file named "a" as "a_0", "a_1" and so on, which
+        can't be told apart from real files with those names. Any such file is put in a
+        group of its own.
+        """
+        renamed = {
+            f"{name}_{i}"
+            for name, count in Counter(archive.getnames()).items()
+            for i in range(count - 1)
+        }
+        together, alone = [], []
+        for name in names:
+            if name in renamed:
+                alone.append([name])
+            else:
+                together.append(name)
+        return [together, *alone] if together else alone
+
     def _extract_files(self, archive: SevenZipFile, infos: list[FileInfo]) -> dict[str, bytes]:
         """Read the given files from an open archive into memory.
 
@@ -340,7 +371,8 @@ class SevenZipArchiver(Archiver):
 
         Args:
             archive: The archive, opened for reading.
-            infos: Entries from archive.list() to read.
+            infos: Entries from archive.list() to read. Only the first of a repeated
+                name is read.
 
         Returns:
             A mapping of file name to contents, in the order given.
@@ -350,22 +382,20 @@ class SevenZipArchiver(Archiver):
             Exception: Any py7zr failure reading the archive.
 
         """
-        if not infos:
-            return {}
-        for info in infos:
+        first = self._first_by_name(infos)
+        for info in first.values():
             self._check_size(info.filename, info.uncompressed, self.MAX_READ_SIZE)
 
-        # Each product can only be read once, so leave out repeated names
-        names = list(dict.fromkeys(info.filename for info in infos))
-        factory = py7zr.io.BytesIOFactory(self.MAX_READ_SIZE + 1)
-        archive.extract(targets=names, factory=factory)
-
         members = {}
-        for filename in names:
-            content = factory.products[filename].read()
-            self._check_size(filename, len(content), self.MAX_READ_SIZE)
-            members[filename] = content
-        return members
+        for names in self._split_clashing_names(archive, first):
+            archive.reset()  # py7zr can't extract twice without this
+            factory = py7zr.io.BytesIOFactory(self.MAX_READ_SIZE + 1)
+            archive.extract(targets=names, factory=factory)
+            for filename in names:
+                content = factory.products[filename].read()
+                self._check_size(filename, len(content), self.MAX_READ_SIZE)
+                members[filename] = content
+        return {filename: members[filename] for filename in first}
 
     def _write_archive(self, files: dict[str, bytes]) -> None:
         """Write a new archive holding files and swap it in for the current one.

@@ -1271,13 +1271,18 @@ class Comic:
             for filename, data in self._archiver.iter_files(filenames):
                 del remaining[filename]
                 yield filename, data
-        except (OSError, ArchiverReadError) as e:
+        # Damaged files can raise errors the archivers don't convert, such as a codec's own
+        except Exception:
             logger.warning(
-                "Bulk read of '%s' failed, reading files individually: %s", self._path, e
+                "Bulk read of '%s' failed, reading files individually", self._path, exc_info=True
             )
 
         for filename in remaining:
-            data = self._read_file_safely(filename)
+            try:
+                data = self._read_file_safely(filename)
+            except Exception:
+                logger.exception("Error reading '%s' from '%s'", filename, self._path)
+                continue
             if data is not None:
                 yield filename, data
 
