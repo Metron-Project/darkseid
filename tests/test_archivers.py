@@ -2015,3 +2015,59 @@ def test_seven_zip_size_limit_uses_the_copy_that_is_read(temp_dir, monkeypatch):
     assert list(archiver.iter_files(["a.jpg"])) == [("a.jpg", small)]
     with pytest.raises(ArchiverFileTooLargeError):
         list(SevenZipArchiver(temp_dir / "too_large.cb7").iter_files(["a.jpg"]))
+
+
+def _seven_zip_methods(path):
+    """Get the compression methods used in a 7z archive."""
+    with py7zr.SevenZipFile(path) as zf:
+        assert zf.testzip() is None
+        return set(zf.archiveinfo().method_names)
+
+
+def test_seven_zip_stores_images_and_compresses_other_files(temp_dir):
+    """Images are stored as they are, while other files are still compressed."""
+    path = temp_dir / "stored.cb7"
+    archiver = SevenZipArchiver(path)
+    data = b"compressible " * 1000
+
+    assert archiver.write_file("page1.JPG", data)
+    assert archiver.write_file("page2.png", data)
+    assert _seven_zip_methods(path) == {"COPY"}
+    assert path.stat().st_size > len(data) * 2
+
+    assert archiver.write_file("notes.txt", data)
+    assert "LZMA2" in _seven_zip_methods(path)
+    assert path.stat().st_size < len(data) * 2.5
+
+    assert archiver.remove_files(["page1.JPG", "page2.png"])
+    assert "COPY" not in _seven_zip_methods(path)
+    assert path.stat().st_size < len(data)
+    assert archiver.read_file("notes.txt") == data
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"a.jpg": b"", "b.txt": b""},
+        {"a.jpg": b"", "b.txt": b"text"},
+        {"a.jpg": b"image", "b.txt": b""},
+        {"a.jpg": b"image", "b.txt": b"some longer text"},
+        {"a.jpg": b"image", "b.jpg": b"longer image", "c.txt": b"some longer text"},
+        {"a.jpg": b"", "b.jpg": b"image", "c.txt": b"text", "dir/d.png": b"png", "e.txt": b""},
+    ],
+)
+def test_seven_zip_rewrites_keep_every_file(temp_dir, files):
+    """Repeated rewrites preserve all contents, whatever mix of files there is.
+
+    py7zr corrupts some archives that are written in two steps, such as those with a
+    single image, so these cover the combinations that are written differently.
+    """
+    archiver = SevenZipArchiver(temp_dir / "rewrite.cb7")
+    for name, data in files.items():
+        assert archiver.write_file(name, data)
+    assert archiver.write_file("ComicInfo.xml", b"<old/>")
+    assert archiver.write_file("ComicInfo.xml", b"<new/>")
+
+    expected = {**files, "ComicInfo.xml": b"<new/>"}
+    assert archiver.get_filename_list() == sorted(expected)
+    assert dict(archiver.iter_files(expected)) == expected

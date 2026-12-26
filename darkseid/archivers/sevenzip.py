@@ -40,6 +40,7 @@ from __future__ import annotations
 import logging
 from collections import Counter
 from contextlib import suppress
+from pathlib import PurePath
 from typing import TYPE_CHECKING, ClassVar
 
 # Pyright treats the module as always bound; at runtime it's only used when available.
@@ -56,6 +57,7 @@ except ImportError:
     PY7ZR_AVAILABLE = False
 
 from darkseid.archivers.archiver import Archiver, ArchiverReadError
+from darkseid.constants import IMAGE_EXTENSIONS
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
@@ -397,25 +399,44 @@ class SevenZipArchiver(Archiver):
                 members[filename] = content
         return {filename: members[filename] for filename in first}
 
+    @staticmethod
+    def _is_image(filename: str) -> bool:
+        """Check whether a file is an image, going by its extension."""
+        return PurePath(filename).suffix.lower() in IMAGE_EXTENSIONS
+
     def _write_archive(self, files: dict[str, bytes]) -> None:
         """Write a new archive holding files and swap it in for the current one.
 
         The archive is written to a temporary file that replaces the original only
         once it is complete, so the original is left untouched if writing fails.
 
+        Images are already compressed, so they are stored as they are; compressing
+        them again is very slow and saves little space. A py7zr session uses one
+        compression method throughout, so other files are appended in a second one.
+        An archive with fewer than two images is compressed as a whole.
+
         Args:
-            files: A mapping of file name to contents, in archive order.
+            files: A mapping of file name to contents. Images are written first,
+                otherwise keeping this order.
 
         Raises:
             Exception: Any py7zr or file system failure writing the archive.
 
         """
-        with (
-            self._atomic_replace() as out_path,
-            py7zr.SevenZipFile(out_path, mode="w") as write_archive,
-        ):
-            for filename, content in files.items():
-                write_archive.writestr(content, filename)
+        images = {name: data for name, data in files.items() if data and self._is_image(name)}
+        # py7zr (1.1.4) writes a corrupt archive when appending to one whose only block has
+        # a single file, or none with any data, so store images separately only from two up.
+        if len(images) < 2:  # noqa: PLR2004
+            images = {}
+        others = {name: data for name, data in files.items() if name not in images}
+        with self._atomic_replace() as out_path:
+            mode = "w"
+            for group, filters in ((images, [{"id": py7zr.FILTER_COPY}]), (others, None)):
+                if group:
+                    with py7zr.SevenZipFile(out_path, mode=mode, filters=filters) as archive:
+                        for filename, content in group.items():
+                            archive.writestr(content, filename)
+                    mode = "a"
 
         self.invalidate_cache()
 
